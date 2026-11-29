@@ -1231,6 +1231,10 @@ struct CalleeRef {
     name: String,
     decl: bool,
     ty: FuncType,
+    /// C types the callee declares for its parameters. A frame address is
+    /// emitted as an integer, so it needs the callee's own `struct sN *` here
+    /// to convert; `ty` alone only says `ptr`.
+    c_params: std::collections::BTreeMap<u32, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2726,6 +2730,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 name: name.to_string(),
                 decl: f.entry.is_none() && f.blocks.is_empty(),
                 ty: f.ty.clone(),
+                c_params: f.attrs.c_params.clone(),
             });
         }
         if let Some(d) = self.module.decl(name) {
@@ -2733,6 +2738,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 name: name.to_string(),
                 decl: true,
                 ty: d.ty.clone(),
+                c_params: d.attrs.c_params.clone(),
             });
         }
         None
@@ -2938,6 +2944,18 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     self.cty(&t)
                 }
             };
+            // The callee can name a sharper C type than its IR signature: a
+            // parameter whose home is a struct is declared `struct sN *`, not
+            // `uint64_t`. A frame address is emitted as an integer, so without
+            // this an argument to such a parameter was passed as `(uint64_t)`
+            // and clang rejected the C with -Wint-conversion.
+            if let Some(c) = callee {
+                if let Some(d) = c.c_params.get(&(k as u32)) {
+                    if !d.is_empty() {
+                        to = d.clone();
+                    }
+                }
+            }
             if callee.is_none() {
                 to = self.cty_of(f, *a);
                 if let Some(name) = self.callback_type(callee_v) {
@@ -4604,6 +4622,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 name: d.name.clone(),
                 decl: true,
                 ty: d.ty.clone(),
+                c_params: d.attrs.c_params.clone(),
             };
             let ret = self.import_result_ty(&cr, p);
             let mut args = p.args.join(", ");
@@ -4661,6 +4680,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     name: name.clone(),
                     decl: true,
                     ty: f.ty.clone(),
+                    c_params: f.attrs.c_params.clone(),
                 };
                 let ret = self.import_result_ty(&cr, p);
                 let mut s = format!("{} {}({}", ret, fn_name(&name, true), {

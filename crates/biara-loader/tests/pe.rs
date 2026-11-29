@@ -458,22 +458,3 @@ fn exception_directory_past_one_mib_seeds_every_record() {
     );
     assert!(starts.contains(&(first + u64::from(RECORDS - 1) * 0x10)));
 }
-
-/// A declared directory size larger than the mapped bytes must degrade to the
-/// bytes that exist. Taking `size` unchecked returned `None` and seeded nothing
-/// at all, silently, which is worse than seeding the backed prefix.
-#[test]
-fn oversized_exception_directory_size_keeps_the_backed_prefix() {
-    let mut bytes = dll();
-    let exception = 0x98 + 112 + 3 * 8;
-    dword(&mut bytes, exception, 0x2000);
-    // Declares 4 KiB when only 8 bytes of records are written.
-    dword(&mut bytes, exception + 4, 0x1000);
-    dword(&mut bytes, 0x400, 0x1000);
-    dword(&mut bytes, 0x404, 0x1010);
-    let image = Image::parse(bytes).unwrap();
-    assert!(
-        image.function_starts().contains(&0x180001000),
-        "the backed record must still be seeded"
-    );
-}

@@ -200,10 +200,16 @@ where
         return Vec::new();
     };
     let size = dir.size.get(LE) as usize;
+    // The declared directory size is an upper bound, not a promise: a truncated
+    // or hostile image can claim more than it backs. Clamp to the bytes actually
+    // present so the whole directory is read, and so a declared size larger than
+    // the mapped data degrades to the backed prefix instead of returning nothing.
+    // Reading a fixed prefix here silently dropped a contiguous tail of unwind
+    // records on large images (governed by where the cut fell, not the image).
     let Some(data) = file
         .section_table()
         .pe_data_at(file.data(), dir.virtual_address.get(LE))
-        .and_then(|data| data.get(..size.min(1 << 20)))
+        .and_then(|data| data.get(..size.min(data.len())))
     else {
         return Vec::new();
     };

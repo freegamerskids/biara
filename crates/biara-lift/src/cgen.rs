@@ -3060,7 +3060,22 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     return format!("{}(0)", fn_name(name, c.decl));
                 }
             }
-            let argtext = self.call_args(f, callv, cr.as_ref());
+            let mut argtext = self.call_args(f, callv, cr.as_ref());
+            // A known prototype fixes the argument count, but a guest can pass
+            // fewer: glibc's `__libc_start_main` takes `stack_end` as its
+            // seventh argument and many guests stop at six. The declaration is
+            // the ABI-true one, so fill the tail with zeroes instead of letting
+            // clang reject the call for having too few arguments.
+            if let Some(p) = cr.as_ref().and_then(|c| self.prototype(&c.name)) {
+                if !p.variadic && args.len() < p.args.len() {
+                    for k in args.len()..p.args.len() {
+                        if !argtext.is_empty() {
+                            argtext.push_str(", ");
+                        }
+                        argtext.push_str(&conv("0", "uint64_t", p.args[k]));
+                    }
+                }
+            }
             let mut result = format!("{}({})", fn_name(name, cr.as_ref().map(|c| c.decl).unwrap_or(true)), argtext);
             if let Some(c) = &cr {
                 if let Some(p) = self.prototype(&c.name) {
@@ -5409,7 +5424,17 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 }
             }
             let ty = ftypes.get(i).cloned().unwrap_or(Type::Void);
-            let cty = self.cty(&ty);
+            // The guest's formal can be declared `struct sN *`; convert to the
+            // type the function is declared with, not its IR type, or clang
+            // rejects the call with -Wint-conversion.
+            let declared = self
+                .declared_param(&f.attrs, f.params.len(), i)
+                .filter(|d| !d.is_empty())
+                .or_else(|| self.inferred_param_type(&f.attrs, i));
+            let cty = match declared {
+                Some(d) => d,
+                None => self.cty(&ty),
+            };
             if !args.is_empty() {
                 args.push_str(", ");
             }

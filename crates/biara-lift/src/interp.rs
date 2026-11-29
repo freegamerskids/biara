@@ -166,6 +166,21 @@ impl Interp<'_> {
         let bare = name.strip_prefix("helper_")?;
         let arg = |i: usize| args.get(i).copied().unwrap_or(0) as u64;
         match bare {
+            "read_eflags" if args.len() == 1 => {
+                let [op, dst, src, src2] = self.x86_eflags_registers?;
+                let base = arg(0);
+                let read = |this: &Self, (off, bits): (u64, u32)| {
+                    this.load(u128::from(base.wrapping_add(off)), bits)
+                        .ok()
+                        .map(|value| value as u64)
+                };
+                Some(u128::from(x86_flags(
+                    read(self, dst)?,
+                    read(self, src)?,
+                    read(self, src2)?,
+                    read(self, op)? as u32,
+                )))
+            }
             "cc_compute_c" if args.len() == 4 => {
                 Some(u128::from(x86_carry(arg(0), arg(1), arg(2), arg(3) as u32)))
             }
@@ -613,6 +628,7 @@ const MAX_DEPTH: usize = 512;
 pub struct Interp<'a> {
     module: &'a Module,
     x86_divide_registers: Option<(u64, u64)>,
+    x86_eflags_registers: Option<[(u64, u32); 4]>,
     /// Guest-memory bounds; the lifted code addresses host memory directly.
     memory: (u64, u64),
     /// Addresses of globals, by name; shared with each frame so a constant
@@ -658,6 +674,7 @@ impl<'a> Interp<'a> {
         Self {
             module,
             x86_divide_registers: None,
+            x86_eflags_registers: None,
             memory,
             extra: Vec::new(),
             dispatch: std::cell::Cell::new(None),
@@ -683,12 +700,23 @@ impl<'a> Interp<'a> {
             let temp = info.globals.iter().find(|temp| {
                 temp.name.as_deref() == Some(name)
                     && temp.mem_base == Some(info.env_global)
-                    && temp.ty.bits() == 64
             })?;
-            u64::try_from(temp.mem_offset).ok()
+            Some((
+                u64::try_from(temp.mem_offset).ok()?,
+                temp.ty.bits(),
+            ))
         };
         self.x86_divide_registers = if info.arch == "x86_64" {
-            reg("rax").zip(reg("rdx"))
+            reg("rax").zip(reg("rdx")).map(|(rax, rdx)| (rax.0, rdx.0))
+        } else {
+            None
+        };
+        self.x86_eflags_registers = if info.arch == "x86_64" {
+            reg("cc_op")
+                .zip(reg("cc_dst"))
+                .zip(reg("cc_src"))
+                .zip(reg("cc_src2"))
+                .map(|(((op, dst), src), src2)| [op, dst, src, src2])
         } else {
             None
         };

@@ -64,8 +64,7 @@ impl<'f> EdgeRanges<'f> {
     }
 
     /// A range for `value` from a dominating `if` guard, walking the
-    /// single-predecessor chain above `block`. `if (v > k) escape` with
-    /// `block` on the false arm gives `v <= k`.
+    /// single-predecessor chain above `block`.
     /// The range a value's own definition guarantees, independent of any
     /// guard: masking with a contiguous low mask always yields at most that
     /// mask. Anything else is left full — a partial bound here would be a
@@ -162,34 +161,17 @@ impl<'f> EdgeRanges<'f> {
                 }
                 _ => return None,
             };
-            // `b` must be the false arm, so the guard's predicate failed.
-            if yes == b || no != b {
+            let taken = if yes == b {
+                true
+            } else if no == b {
+                false
+            } else {
                 return None;
-            }
-            if let Some(Inst::Icmp {
-                pred,
-                ty,
-                lhs,
-                rhs,
-            }) = self.f.inst(cond)
-            {
-                let w = ty.int_bits()?;
-                // The guard compares the value through whatever widening or
-                // truncation the lifter inserted; both preserve it.
-                if *lhs == value
-                    || self.same_under_casts(*lhs, value)
-                    || self.same_masked_value(*lhs, value)
-                {
-                    if let Some(k) = self.const_value(*rhs) {
-                        let bound = k & biara_ir::analysis::mask(w);
-                        return match pred {
-                            IntPred::Ugt => Some(ConstantRange::new(0, bound, w)),
-                            IntPred::Uge => {
-                                Some(ConstantRange::new(0, bound.wrapping_sub(1), w))
-                            }
-                            _ => None,
-                        };
-                    }
+            };
+            let mut budget = VISITS;
+            if let Some(range) = self.condition_range(value, cond, taken, DEPTH, &mut budget) {
+                if !range.full {
+                    return Some(range);
                 }
             }
             b = p;
@@ -208,12 +190,91 @@ impl<'f> EdgeRanges<'f> {
             return base;
         };
         let mut budget = VISITS;
-        let refined = self.apply_context_facts(value, block, base, &mut budget);
+        let direct = self.apply_context_facts(value, block, base, &mut budget);
+        let refined = if direct.full {
+            self.expression_range(value, block, DEPTH, &mut budget)
+                .unwrap_or(direct)
+        } else {
+            direct
+        };
         // Only a narrowing inside the baseline is a fact.
         match base.intersect(&refined) {
             Some(r) if !r.full && r != base => r,
             _ => base,
         }
+    }
+
+    /// Transfer ranges from guarded operands through the expression used at
+    /// this point. Unsupported operations and exhausted walks stay unknown.
+    fn expression_range(
+        &self,
+        value: ValueId,
+        block: BlockId,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<ConstantRange> {
+        let width = self.width_of(value)?;
+        if let Some(constant) = self.const_value(value) {
+            return Some(ConstantRange::single(constant, width));
+        }
+        if *budget == 0 || depth == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if let Some(range) = self
+            .guard_range(value, block)
+            .filter(|range| !range.full)
+        {
+            return Some(range);
+        }
+        let direct = self.apply_context_facts(value, block, ConstantRange::full(width), budget);
+        if !direct.full {
+            return Some(direct);
+        }
+        if let Some(Inst::Zext { from, value, .. }) = self.f.inst(value) {
+            let source_width = from.int_bits()?;
+            let source = self.expression_range(*value, block, depth - 1, budget)?;
+            if source.full || source.lo > source.hi {
+                return Some(ConstantRange::new(
+                    0,
+                    biara_ir::analysis::mask(source_width),
+                    width,
+                ));
+            }
+            return Some(ConstantRange::new(source.lo, source.hi, width));
+        }
+        let Some(Inst::Bin { op, lhs, rhs, .. }) = self.f.inst(value) else {
+            return None;
+        };
+        let lhs = self.expression_range(*lhs, block, depth - 1, budget)?;
+        let rhs = self.expression_range(*rhs, block, depth - 1, budget)?;
+        if lhs.width != width || rhs.width != width {
+            return None;
+        }
+        Some(match op {
+            BinOp::Add => lhs.add(&rhs),
+            BinOp::Sub => lhs.sub(&rhs),
+            BinOp::Mul => {
+                let mask = biara_ir::analysis::mask(width);
+                if !lhs.full
+                    && !rhs.full
+                    && lhs.lo <= lhs.hi
+                    && rhs.lo <= rhs.hi
+                    && lhs.hi * rhs.hi <= mask
+                {
+                    lhs.multiply(&rhs)
+                } else {
+                    ConstantRange::full(width)
+                }
+            }
+            BinOp::And => exact_bitwise(&lhs, &rhs, |a, b| a & b)
+                .unwrap_or_else(|| ConstantRange::full(width)),
+            BinOp::Or => exact_bitwise(&lhs, &rhs, |a, b| a | b)
+                .unwrap_or_else(|| ConstantRange::full(width)),
+            BinOp::Xor => exact_bitwise(&lhs, &rhs, |a, b| a ^ b)
+                .unwrap_or_else(|| ConstantRange::full(width)),
+            _ => return None,
+        })
     }
 
     /// Intersect `r` with what must hold on entry to `block`.
@@ -390,7 +451,7 @@ impl<'f> EdgeRanges<'f> {
                     let pred = if k == 1 { swap(*pred) } else { *pred };
                     let pred = if taken { pred } else { negate(pred) };
                     let region = ConstantRange::icmp_region(pred, c, w);
-                    if side == value {
+                    if side == value || self.same_masked_value(side, value) {
                         return Some(region.trunc(width));
                     }
                     // `and(X, Want)` against a dominating `and(X, Have)`.
@@ -478,6 +539,35 @@ impl<'f> EdgeRanges<'f> {
     fn dominates(&self, a: BlockId, b: BlockId) -> bool {
         self.doms.dominates(a, b)
     }
+}
+
+fn exact_bitwise(
+    lhs: &ConstantRange,
+    rhs: &ConstantRange,
+    op: impl Fn(u128, u128) -> u128,
+) -> Option<ConstantRange> {
+    const MAX_PAIRS: u128 = 4096;
+    let left = lhs.intervals();
+    let right = rhs.intervals();
+    let cardinality =
+        |intervals: &[(u128, u128)]| intervals.iter().map(|(lo, hi)| hi - lo + 1).sum::<u128>();
+    if cardinality(&left).checked_mul(cardinality(&right))? > MAX_PAIRS {
+        return None;
+    }
+    let mut lo = u128::MAX;
+    let mut hi = 0;
+    for (a0, a1) in left {
+        for a in a0..=a1 {
+            for &(b0, b1) in &right {
+                for b in b0..=b1 {
+                    let value = op(a, b) & biara_ir::analysis::mask(lhs.width);
+                    lo = lo.min(value);
+                    hi = hi.max(value);
+                }
+            }
+        }
+    }
+    Some(ConstantRange::new(lo, hi, lhs.width))
 }
 
 /// Bound `and(X, want)` using a dominating sibling `and(X, have)` fact.

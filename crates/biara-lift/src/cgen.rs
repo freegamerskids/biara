@@ -1701,6 +1701,25 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
         ))
     }
 
+    /// The C type the callee declares for formal `k`, from the same two
+    /// sources its own signature is built from: a `biara.c_type` spelling, or
+    /// the struct layout an argument binding names. Empty when neither applies.
+    ///
+    /// A call argument has to be converted to this, not to the callee's IR
+    /// type: a frame address prints as an integer, and an integer passed to a
+    /// parameter the callee declares `struct sN *` is rejected by clang with
+    /// -Wint-conversion.
+    fn callee_param_type(&self, callee: Option<&CalleeRef>, k: usize) -> Option<String> {
+        let c = callee?;
+        let f = self.module.function(&c.name)?;
+        if k >= f.params.len() {
+            return None;
+        }
+        self.declared_param(&f.attrs, f.params.len(), k)
+            .filter(|d| !d.is_empty())
+            .or_else(|| self.inferred_param_type(&f.attrs, k))
+    }
+
     fn cty_of(&self, f: &Function, v: ValueId) -> String {
         if let Some(t) = self.callback_type(v) {
             return t;
@@ -2931,10 +2950,6 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 }
             }
             let mut to = match callee {
-                Some(c) if !c.decl && k < c.ty.params.len() => {
-                    let t = c.ty.params[k].clone();
-                    self.cty(&t)
-                }
                 Some(c) if k < c.ty.params.len() => {
                     let t = c.ty.params[k].clone();
                     self.cty(&t)
@@ -2944,17 +2959,11 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     self.cty(&t)
                 }
             };
-            // The callee can name a sharper C type than its IR signature: a
-            // parameter whose home is a struct is declared `struct sN *`, not
-            // `uint64_t`. A frame address is emitted as an integer, so without
-            // this an argument to such a parameter was passed as `(uint64_t)`
-            // and clang rejected the C with -Wint-conversion.
-            if let Some(c) = callee {
-                if let Some(d) = c.c_params.get(&(k as u32)) {
-                    if !d.is_empty() {
-                        to = d.clone();
-                    }
-                }
+            // The callee's own signature can name a sharper C type than its IR
+            // signature (`struct sN *` for a struct-bound parameter). Convert
+            // to that, the way the callee declares it.
+            if let Some(d) = self.callee_param_type(callee, k) {
+                to = d;
             }
             if callee.is_none() {
                 to = self.cty_of(f, *a);

@@ -94,6 +94,9 @@ pub struct Layouts {
     pub layouts: Vec<Layout>,
     /// `(class id, layout id)` for each pointer class that became a struct.
     pub bindings: Vec<(i64, usize)>,
+    /// `(function entry, parameter index, layout id)` for parameters whose
+    /// recovered pointer class has a struct layout.
+    pub arg_bindings: Vec<(u64, u32, usize)>,
     /// Human-readable notes on bounded work and explicit conflicts.
     pub limits: Vec<String>,
 }
@@ -783,6 +786,15 @@ impl Analysis {
             .keys()
             .filter_map(|&c| self.id_of_class(c).map(|id| (c as i64, id)))
             .collect();
+        let arg_bindings = self
+            .export
+            .args
+            .iter()
+            .filter_map(|binding| {
+                let layout = binding.class.and_then(|class| self.id_of_class(class))?;
+                Some((binding.function, binding.index, layout))
+            })
+            .collect();
         let mut limits = Vec::new();
         if self.dropped.fixpoint_truncated {
             limits.push(format!(
@@ -823,6 +835,7 @@ impl Analysis {
         Layouts {
             layouts,
             bindings,
+            arg_bindings,
             limits,
         }
     }

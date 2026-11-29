@@ -1062,6 +1062,21 @@ pub(crate) fn known_proto_arity(name: &str) -> Option<u32> {
 }
 
 static KNOWN_PROTOS: &[ImportPrototype] = &[
+    proto(
+        "__libc_start_main",
+        "int32_t",
+        &[
+            "int32_t (*)(int32_t, char **, char **)",
+            "int32_t",
+            "char **",
+            "void (*)(void)",
+            "void (*)(void)",
+            "void (*)(void)",
+            "void *",
+        ],
+        false,
+        false,
+    ),
     proto("malloc", "uint8_t *", &["uint64_t"], false, false),
     proto("calloc", "uint8_t *", &["uint64_t", "uint64_t"], false, false),
     proto("realloc", "uint8_t *", &["uint8_t *", "uint64_t"], false, false),
@@ -1668,6 +1683,20 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
         })
     }
 
+    fn inferred_param_type(&self, attrs: &FuncAttrs, i: usize) -> Option<String> {
+        let entry = attrs.entry_addr?;
+        let (_, _, layout) = self
+            .opts
+            .layouts
+            .arg_bindings
+            .iter()
+            .find(|&&(function, index, _)| function == entry && index == i as u32)?;
+        Some(format!(
+            "{} *",
+            self.opts.layouts.layouts.get(*layout)?.name
+        ))
+    }
+
     fn cty_of(&self, f: &Function, v: ValueId) -> String {
         if let Some(t) = self.callback_type(v) {
             return t;
@@ -1677,6 +1706,9 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 if !d.is_empty() {
                     return d;
                 }
+            }
+            if let Some(t) = self.inferred_param_type(&f.attrs, *index as usize) {
+                return t;
             }
         }
         match self.value_cty.get(&(self.current_fn, v)) {
@@ -1909,9 +1941,9 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
             unreachable!()
         };
         let declared = match f.value(rv) {
-            Value::Param { index, .. } => {
-                self.declared_param(&f.attrs, f.params.len(), *index as usize)
-            }
+            Value::Param { index, .. } => self
+                .declared_param(&f.attrs, f.params.len(), *index as usize)
+                .or_else(|| self.inferred_param_type(&f.attrs, *index as usize)),
             _ => None,
         };
         let pointee = declared
@@ -4707,7 +4739,9 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 match cb {
                     Some(cb) => cb,
                     None => {
-                        let declared = self.declared_param(&f.attrs, f.params.len(), k);
+                        let declared = self
+                            .declared_param(&f.attrs, f.params.len(), k)
+                            .or_else(|| self.inferred_param_type(&f.attrs, k));
                         match declared {
                             Some(d) if !d.is_empty() => d,
                             _ => self.cty(&params[k]),
@@ -5029,7 +5063,10 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
             let t = if let Some(cb) = self.callback_type(v) {
                 cb
             } else if let Value::Param { index, .. } = f.value(v) {
-                match self.declared_param(&f.attrs, f.params.len(), *index as usize) {
+                match self
+                    .declared_param(&f.attrs, f.params.len(), *index as usize)
+                    .or_else(|| self.inferred_param_type(&f.attrs, *index as usize))
+                {
                     Some(d) if !d.is_empty() => d,
                     _ => {
                         let ty = f.ty(v);

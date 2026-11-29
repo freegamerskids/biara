@@ -262,6 +262,7 @@ fn fixed_arity(import: &str) -> Option<u32> {
         | "chmod" | "strncpy" | "strncat" | "strcat" | "strcpy" | "strtol" | "strtoul"
         | "strtoll" | "strtoull" | "calloc_ifunc" | "fread_unlocked" | "fwrite_unlocked" => 3,
         "bsearch" | "pread" | "pwrite" | "lseek" => 4,
+        "__libc_start_main" => 7,
         _ => return None,
     })
 }

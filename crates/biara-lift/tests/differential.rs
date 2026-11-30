@@ -342,11 +342,18 @@ fn inputs() -> Vec<(u64, u64)> {
     v
 }
 
+/// `Libtcg` loads a shared QEMU translator; recovery from several test
+/// threads at once is not a supported concurrent use of that process-wide
+/// state. Keep the test binary's recovery calls serial even though the
+/// interpreter and native ground truth are independent.
+static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 type Shared = std::sync::Arc<parking_lot::Mutex<Libtcg>>;
 
 /// Recover the functions reachable from `entries` within the test corpus,
 /// jump tables included.
 fn recover_at(entries: &[u64]) -> (Shared, Cfg) {
+    let _serial = RECOVERY_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let shared = Libtcg::load(&Libtcg::find("x86_64").expect("libtcg"), None).expect("load libtcg");
     let mut lib = shared.lock();
     let begin = addr_of!(biara_t_begin) as u64;

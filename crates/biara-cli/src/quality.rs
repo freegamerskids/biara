@@ -212,7 +212,12 @@ fn edges(cfg: &Cfg) -> BTreeSet<Edge> {
                         }
                     }
                 }
-                ExitKind::Syscall { .. } | ExitKind::Return => {}
+                ExitKind::Syscall { .. }
+                | ExitKind::Return
+                | ExitKind::Trap
+                | ExitKind::PointerTailCall { .. }
+                | ExitKind::ComputedIndex
+                | ExitKind::RegisterTarget => {}
             }
         }
     }

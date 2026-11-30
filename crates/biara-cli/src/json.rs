@@ -96,6 +96,9 @@ struct Report<'a, A: Serialize> {
     kind: &'static str,
     image: ImageInfo<'a>,
     completeness: Completeness<'a>,
+    /// No resolution budget truncated the recovered facts (also nested under
+    /// `completeness` for the original consumers).
+    facts_admissible: bool,
     debug: &'a biara_loader::DebugStatus,
     assumptions: &'static [&'static str],
     analysis: A,
@@ -288,8 +291,14 @@ fn exit(kind: ExitKind) -> Value {
         ExitKind::IndirectCall { ret, slot } => {
             json!({"kind":"indirect_call","continuation":ret,"slot":slot})
         }
-        ExitKind::IndirectJump { slot } => json!({"kind":"indirect_jump","slot":slot}),
+        ExitKind::IndirectJump { slot, .. } => json!({"kind":"indirect_jump","slot":slot}),
+        ExitKind::PointerTailCall { slot, offset } => {
+            json!({"kind":"pointer_tailcall","slot":slot,"offset":offset})
+        }
+        ExitKind::ComputedIndex => json!({"kind":"computed_index"}),
+        ExitKind::RegisterTarget => json!({"kind":"register_target"}),
         ExitKind::Return => json!({"kind":"return"}),
+        ExitKind::Trap => json!({"kind":"trap"}),
         ExitKind::Syscall { next } => json!({"kind":"syscall","continuation":next}),
     }
 }
@@ -336,6 +345,7 @@ fn report<'a, A: Serialize>(
         kind,
         image: image_info(&a.binary, image),
         completeness: Completeness(cfg),
+        facts_admissible: cfg.recovery.facts_admissible(),
         debug: &image.debug_status,
         assumptions: &[
             "Recovered code, not a semantic-equivalence or safety certificate",
@@ -365,6 +375,33 @@ pub(crate) fn types(
     )
 }
 
+/// Blocks attached to a function but not reachable from its entry: the cold
+/// tail decoded inside a sized function body. The entry is excluded even
+/// though it has no intra-procedural predecessor.
+fn cold_blocks(cfg: &Cfg) -> BTreeSet<u64> {
+    let mut predecessors = BTreeSet::new();
+    for (&pc, block) in &cfg.blocks {
+        for exit in &block.exits {
+            predecessors.extend(exit.kind.local_successors());
+            if matches!(exit.kind, ExitKind::IndirectJump { .. })
+                && let Some(targets) = cfg.jump_tables.get(&pc)
+            {
+                predecessors.extend(targets.iter().copied());
+            }
+        }
+    }
+    cfg.functions
+        .values()
+        .flat_map(|function| {
+            function
+                .blocks
+                .iter()
+                .copied()
+                .filter(|pc| *pc != function.entry && !predecessors.contains(pc))
+        })
+        .collect()
+}
+
 pub(crate) fn lift(
     a: &LiftArgs,
     image: &Image,
@@ -389,6 +426,7 @@ pub(crate) fn lift(
                 functions: F,
                 blocks: B,
             }
+            let cold = cold_blocks(cfg);
             emit(
                 false,
                 a.output.as_deref(),
@@ -399,7 +437,7 @@ pub(crate) fn lift(
                     "cfg",
                     CfgRows {
                         functions: Rows(|| {
-                            cfg.functions.values().map(|f|json!({"address":f.entry,"name":name_of(f.entry),"blocks":f.blocks,"calls":f.calls,"tail_calls":f.tail_calls,"may_return":f.returns}))
+                            cfg.functions.values().map(|f|json!({"address":f.entry,"name":name_of(f.entry),"blocks":f.blocks,"cold_tail":f.blocks.iter().filter(|pc|cold.contains(pc)).collect::<Vec<_>>(),"calls":f.calls,"tail_calls":f.tail_calls,"may_return":f.returns}))
                         }),
                         blocks: Rows(|| {
                             // Which work limit, if any, truncated this site. A
@@ -409,7 +447,15 @@ pub(crate) fn lift(
                             // Only the table cap is per-address; the round and
                             // callback caps are reported in `recovery` and
                             // summarised by `facts_admissible`.
-                            cfg.blocks.iter().map(|(&pc,b)|json!({"address":pc,"end":b.end(),"instructions":b.insns,"exits":b.exits.iter().map(|e|exit(e.kind)).collect::<Vec<_>>(),"jump_targets":cfg.jump_tables.get(&pc),"jump_targets_complete":!cfg.incomplete_jump_tables.contains(&pc),"limit":cfg.recovery.table_limit_sites.contains(&pc).then_some("table_entries"),"call_targets":cfg.indirect_calls.get(&pc).map(|t|json!({"targets":t.targets,"complete":t.complete,"skipped":t.skipped}))}))
+                            cfg.blocks.iter().map(|(&pc,b)| {
+                                let reason = cfg.recovery.limit_reasons.get(&pc);
+                                let mut row = json!({"address":pc,"end":b.end(),"instructions":b.insns,"exits":b.exits.iter().map(|e|exit(e.kind)).collect::<Vec<_>>(),"cold":cold.contains(&pc),"jump_targets":cfg.jump_tables.get(&pc),"jump_targets_complete":!cfg.incomplete_jump_tables.contains(&pc),"call_targets":cfg.indirect_calls.get(&pc).map(|t|json!({"targets":t.targets,"complete":t.complete,"skipped":t.skipped}))});
+                                if let Some(reason) = reason {
+                                    row["limited"] = json!(true);
+                                    row["limit"] = json!(reason);
+                                }
+                                row
+                            })
                         }),
                     },
                 ),

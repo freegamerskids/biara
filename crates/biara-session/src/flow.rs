@@ -151,6 +151,10 @@ impl FlowGraph {
                         }
                     }
                     ExitKind::Return | ExitKind::Jump(_) => {}
+                    ExitKind::Trap
+                    | ExitKind::PointerTailCall { .. }
+                    | ExitKind::ComputedIndex
+                    | ExitKind::RegisterTarget => exits_function = true,
                 }
             }
             nodes.push(FlowNode {

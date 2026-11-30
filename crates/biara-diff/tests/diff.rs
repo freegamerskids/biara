@@ -403,7 +403,7 @@ fn regressions(arch: &str) {
     );
 
     std::sync::Arc::make_mut(partial.blocks.get_mut(&entry).unwrap()).exits[0].kind =
-        biara_cfg::ExitKind::IndirectJump { slot: None };
+        biara_cfg::ExitKind::IndirectJump { slot: None, dispatch: None };
     partial.jump_tables.insert(entry, BTreeSet::from([entry]));
     partial.incomplete_jump_tables.insert(entry);
     let incomplete_jump = Program::new(&partial, &image3);

@@ -54,7 +54,9 @@ mod store;
 mod worker;
 use biara_lift::{RecoverySnapshot, RecoveryState, ResolutionArtifact};
 use biara_tcg::{Block, ContextInfo, IrCodec, Libtcg, TranslationRequest, Translator};
-pub use memory::{inherit_memory_limit, limit_child_memory, limit_memory};
+pub use memory::{
+    inherit_memory_limit, limit_child_memory, limit_memory, limit_memory_range, raise_memory_limit,
+};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},

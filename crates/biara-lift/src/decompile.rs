@@ -529,6 +529,7 @@ fn prepare_c_with<'ctx>(
         &|e| names.get(&e).cloned(),
         "c",
         analysis,
+        false,
     )?;
 
     // Registers: every integer global in env, plus one synthetic lane
@@ -1112,7 +1113,7 @@ fn prepare_c_with<'ctx>(
                     Some(ExitKind::Call { target, ret }) => (Some(target), None, ret),
                     Some(ExitKind::IndirectCall { ret, slot }) => (None, slot, ret),
                     Some(ExitKind::Jump(t)) => (Some(t), None, 0),
-                    Some(ExitKind::IndirectJump { slot }) => (None, slot, 0),
+                    Some(ExitKind::IndirectJump { slot, .. }) => (None, slot, 0),
                     _ => (None, None, 0),
                 };
                 let import = stub

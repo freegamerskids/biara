@@ -18,10 +18,19 @@ const LIMIT_ENV: &str = "BIARA_MEMORY_LIMIT";
 /// than the one they asked for, so a container or systemd limit is visible
 /// instead of being silently underlined by the budget they requested.
 pub fn limit_memory(bytes: u64) -> io::Result<u64> {
+    limit_memory_range(bytes, bytes)
+}
+
+/// Set an address-space soft cap of `soft` with a hard ceiling of `hard`.
+/// The soft cap is what the coordinator uses during recovery; after workers
+/// exit it can raise its effective cap to the hard ceiling for reporting.
+/// Neither value raises an inherited hard limit. Returns the soft cap in force.
+pub fn limit_memory_range(soft: u64, hard: u64) -> io::Result<u64> {
     #[cfg(target_os = "macos")]
     {
-        macos::lower(bytes);
-        Ok(bytes)
+        macos::lower(soft);
+        let _ = hard;
+        Ok(soft)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -32,14 +41,43 @@ pub fn limit_memory(bytes: u64) -> io::Result<u64> {
         if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let effective = (bytes as libc::rlim_t).min(limit.rlim_max);
-        limit.rlim_cur = effective;
-        limit.rlim_max = effective;
+        let hard = (hard as libc::rlim_t).min(limit.rlim_max);
+        let soft = (soft as libc::rlim_t).min(hard);
+        limit.rlim_cur = soft;
+        limit.rlim_max = hard;
         if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(effective as u64)
+        Ok(soft as u64)
     }
+}
+
+/// Raise the effective address-space cap to `bytes`, never above the hard
+/// limit established at startup.
+pub fn raise_memory_limit(bytes: u64) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::raise(bytes);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let cur = (bytes as libc::rlim_t).min(limit.rlim_max);
+        if cur <= limit.rlim_cur {
+            return Ok(());
+        }
+        limit.rlim_cur = cur;
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Spawn `command` capped at `bytes`, and without core dumps.
@@ -95,6 +133,10 @@ mod macos {
 
     static CAP: AtomicU64 = AtomicU64::new(u64::MAX);
     static STARTED: Once = Once::new();
+
+    pub(super) fn raise(bytes: u64) {
+        CAP.fetch_max(bytes, Ordering::Relaxed);
+    }
 
     pub(super) fn lower(bytes: u64) {
         CAP.fetch_min(bytes, Ordering::Relaxed);

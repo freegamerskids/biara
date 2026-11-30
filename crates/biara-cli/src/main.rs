@@ -135,7 +135,8 @@ struct LiftArgs {
     /// LLVM optimisation level (default<O{N}> pipeline); 0 skips it.
     #[arg(short = 'O', default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=3))]
     opt: u8,
-    /// Link the QEMU helper bitcode so optimisation can inline helpers.
+    /// Declare QEMU helpers for external helper-bitcode linking (kept for
+    /// the recomp-link pipeline; biara itself no longer reads bitcode).
     #[arg(long)]
     link_helpers: bool,
     /// Reload every register after every call in the LLVM output, rather
@@ -335,7 +336,7 @@ fn lift(a: LiftArgs) -> Result<()> {
         }
         let module = {
             let guard = lib.lock();
-            biara_lift::lift(
+            biara_lift::lift_executable(
                 &cx,
                 &machine,
                 guard.info(),
@@ -750,7 +751,8 @@ fn recover(
     // total. Report the cap that actually took effect: under a lower inherited
     // hard limit (container, systemd) it is smaller than the requested half and
     // nothing else would say so.
-    let coordinator_cap = service::limit_address_space(budget.memory_bytes / 2)?;
+    let coordinator_cap =
+        service::limit_address_space_range(budget.memory_bytes / 2, budget.memory_bytes)?;
     let workers = budget.workers.max(1);
     let worker_share = budget.memory_bytes / 2 / workers as u64;
     eprintln!(
@@ -789,6 +791,7 @@ fn recover(
             imports: image.imports.clone(),
             discovery,
             function_starts: image.function_starts(),
+            function_extents: image.function_extents(),
             ..Default::default()
         },
         max_rounds: budget.resolution_rounds.unwrap_or(16),
@@ -819,6 +822,14 @@ fn recover(
         opts,
     )?;
     session.finish(&cfg)?;
+    // Recovery workers are gone; grant the coordinator the full budget for
+    // serialising the result, but never above the inherited hard ceiling.
+    drop(session);
+    service::raise_address_space(budget.memory_bytes)?;
+    eprintln!(
+        "analysis: coordinator address space raised to {} MiB for output",
+        budget.memory_bytes >> 20
+    );
     Ok((image, cfg, lib))
 }
 

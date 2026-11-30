@@ -457,7 +457,7 @@ impl<'a> CallSites<'a> {
                     cfg.stub_import(t).is_some()
                 }
                 ExitKind::IndirectCall { slot: Some(s), .. }
-                | ExitKind::IndirectJump { slot: Some(s) } => cfg.imports.contains_key(&s),
+                | ExitKind::IndirectJump { slot: Some(s), .. } => cfg.imports.contains_key(&s),
                 _ => false,
             })
         };
@@ -551,6 +551,7 @@ impl<'a> CallSites<'a> {
                 &|_| None,
                 "calls",
                 Some(analysis),
+                false,
             )?;
             memory::simplify_targets(&module, self.machine)?;
             module.update(|m| {
@@ -1282,7 +1283,7 @@ fn callee(cfg: &Cfg, inst: InstructionValue, pc: u64) -> Option<Callee> {
         return None;
     }
     b.exits.iter().find_map(|x| match x.kind {
-        ExitKind::IndirectCall { slot, .. } | ExitKind::IndirectJump { slot } => {
+        ExitKind::IndirectCall { slot, .. } | ExitKind::IndirectJump { slot, .. } => {
             Some(match slot.and_then(|s| cfg.imports.get(&s)) {
                 Some(import) => Callee::Import(import.clone()),
                 None => Callee::Indirect {

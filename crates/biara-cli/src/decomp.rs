@@ -200,7 +200,7 @@ fn function_facts(
     for &pc in &f.blocks {
         for exit in &cfg.blocks[&pc].exits {
             match exit.kind {
-                ExitKind::IndirectCall { slot, .. } | ExitKind::IndirectJump { slot } => {
+                ExitKind::IndirectCall { slot, .. } | ExitKind::IndirectJump { slot, .. } => {
                     let import = slot.and_then(|s| cfg.imports.get(&s));
                     let (targets, complete) = match exit.kind {
                         ExitKind::IndirectCall { .. } => (

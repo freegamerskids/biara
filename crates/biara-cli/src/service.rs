@@ -219,15 +219,32 @@ fn digest(path: &Path) -> Result<String> {
 /// lower hard limit was inherited (a container, systemd, or a capped parent).
 /// Callers report this number so the real ceiling is visible.
 pub(crate) fn limit_address_space(bytes: u64) -> Result<u64> {
-    if bytes < biara_proto::MIN_WORKER_BYTES {
+    limit_address_space_range(bytes, bytes)
+}
+
+/// Like [`limit_address_space`], but keeps a higher hard ceiling so the
+/// coordinator can raise its soft cap for output after recovery workers exit.
+pub(crate) fn limit_address_space_range(soft: u64, hard: u64) -> Result<u64> {
+    if soft < biara_proto::MIN_WORKER_BYTES {
         bail!("coordinator address-space budget must be at least 1 GiB");
     }
     #[cfg(unix)]
     {
-        Ok(biara_engine::limit_memory(bytes)?)
+        Ok(biara_engine::limit_memory_range(soft, hard)?)
     }
     #[cfg(not(unix))]
     bail!("memory budgets require Unix resource limits");
+}
+
+/// Raise the coordinator's soft address-space cap for the reporting phase.
+pub(crate) fn raise_address_space(bytes: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        biara_engine::raise_memory_limit(bytes)?;
+    }
+    #[cfg(not(unix))]
+    bail!("memory budgets require Unix resource limits");
+    Ok(())
 }
 /// Linux RSS watchdog over every process in the job's process group — not just the largest worker. Best-effort sampling (100 ms poll, races with fork/exit); the hard enforcement boundary is the deployment's cgroup memory.max, not this monitor. Never claim cgroup confinement here.
 #[cfg(target_os = "linux")]
@@ -557,8 +574,14 @@ fn cfg_block(block: &biara_cfg::BasicBlock) -> CfgBlock {
                     ExitKind::IndirectCall { ret, slot } => {
                         ("indirect_call", None, Some(ret), slot)
                     }
-                    ExitKind::IndirectJump { slot } => ("indirect_jump", None, None, slot),
+                    ExitKind::IndirectJump { slot, .. } => ("indirect_jump", None, None, slot),
                     ExitKind::Return => ("return", None, None, None),
+                    ExitKind::Trap => ("trap", None, None, None),
+                    ExitKind::PointerTailCall { slot, .. } => {
+                        ("pointer_tailcall", None, None, slot)
+                    }
+                    ExitKind::ComputedIndex => ("computed_index", None, None, None),
+                    ExitKind::RegisterTarget => ("register_target", None, None, None),
                     ExitKind::Syscall { next } => ("syscall", None, Some(next), None),
                 };
                 CfgExit {
@@ -674,6 +697,7 @@ pub(crate) fn execute(directory: &Path) -> Result<()> {
             max_blocks: job.limits.max_blocks,
             imports: image.imports.clone(),
             function_starts: image.function_starts(),
+            function_extents: image.function_extents(),
             discovery: job.entries.is_empty().then(|| biara_cfg::Discovery {
                 code: image.code.clone(),
                 extents: image.function_extents(),

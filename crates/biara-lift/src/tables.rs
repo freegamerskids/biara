@@ -12,7 +12,7 @@ use std::{
     ffi::{CString, c_char, c_void},
 };
 
-use biara_cfg::{Cfg, ExitKind, Options};
+use biara_cfg::{Cfg, DispatchKind, ExitKind, LimitReason, Options};
 use biara_tcg::Libtcg;
 use biara_ir_compat::{
     context::{AsContextRef, Context},
@@ -122,6 +122,7 @@ pub fn analyze_resolution(
             only: pending,
             target_markers: true,
         }),
+        false,
     )?;
     let targets = find(&module, machine, read, max_entries)?;
     let mut calls = CallSites::for_resolution(machine, info, cfg)?;
@@ -319,7 +320,7 @@ pub fn recover_resolving<'c>(
                 b.exits
                     .iter()
                     .any(|x| match x.kind {
-                        ExitKind::IndirectCall { slot, .. } | ExitKind::IndirectJump { slot } => {
+                        ExitKind::IndirectCall { slot, .. } | ExitKind::IndirectJump { slot, .. } => {
                             slot.is_none_or(|s| !cfg.imports.contains_key(&s))
                         }
                         _ => false,
@@ -384,17 +385,31 @@ pub fn recover_resolving<'c>(
             state.callback_entries,
         );
         if pending.is_empty() {
+            finish_dispatch_exits(&mut cfg);
             return Ok(cfg);
         }
         if round >= opts.max_rounds {
             for &entry in &pending {
                 for b in &cfg.functions[&entry].blocks {
+                    let indirect = cfg.blocks[b].exits.iter().any(|e| {
+                        matches!(
+                            e.kind,
+                            ExitKind::IndirectCall { .. } | ExitKind::IndirectJump { .. }
+                        )
+                    });
+                    if indirect {
+                        cfg.recovery
+                            .limit_reasons
+                            .entry(*b)
+                            .or_insert(LimitReason::Rounds);
+                    }
                     if let Some(targets) = cfg.indirect_calls.get_mut(b) {
                         targets.complete = false;
                     }
                 }
             }
             cfg.recovery.resolution_limit_reached = true;
+            finish_dispatch_exits(&mut cfg);
             return Ok(cfg);
         }
         round += 1;
@@ -420,9 +435,60 @@ pub fn recover_resolving<'c>(
                 }
             })
             .collect();
+        let mut root_sites: BTreeSet<u64> = roots.iter().map(|&(site, ..)| site).collect();
         let callbacks = callback_targets(&mut sites, roots, read, &opts)?;
         drop(sites);
         cfg.recovery.callback_limit_reached |= callbacks.limited;
+        if let Some(reason) = callbacks.limit {
+            if root_sites.is_empty() {
+                // The callback analysis can hit its limit while summarising a
+                // lifted callee without a root site of its own. Attribute the
+                // reason to the indirect sites in the pending bodies so the
+                // per-block JSON still explains the limitation.
+                for &entry in &pending {
+                    root_sites.extend(cfg.functions[&entry].blocks.iter().copied().filter(|b| {
+                        cfg.blocks[b].exits.iter().any(|e| {
+                            matches!(
+                                e.kind,
+                                ExitKind::IndirectCall { .. } | ExitKind::IndirectJump { .. }
+                            )
+                        })
+                    }));
+                }
+            }
+            if root_sites.is_empty() {
+                // Some callback limits are discovered while summarising a
+                // callee with no indirect root of its own. Attribute the reason
+                // to the indirect sites anywhere in the pending graph.
+                root_sites.extend(cfg.blocks.iter().filter_map(|(&site, block)| {
+                    block.exits.iter().any(|e| {
+                        matches!(
+                            e.kind,
+                            ExitKind::IndirectCall { .. } | ExitKind::IndirectJump { .. }
+                        )
+                    }).then_some(site)
+                }));
+            }
+            for site in root_sites {
+                cfg.recovery.limit_reasons.entry(site).or_insert(reason);
+            }
+        } else if callbacks.limited {
+            let reason = if opts.callback_depth_limit == 0 {
+                LimitReason::CallbackDepth
+            } else {
+                LimitReason::CallbackState
+            };
+            for (&site, block) in &cfg.blocks {
+                if block.exits.iter().any(|e| {
+                    matches!(
+                        e.kind,
+                        ExitKind::IndirectCall { .. } | ExitKind::IndirectJump { .. }
+                    )
+                }) {
+                    cfg.recovery.limit_reasons.entry(site).or_insert(reason);
+                }
+            }
+        }
         for &entry in &pending {
             graph_cache.insert(entry, graph_digest(&cfg, &cfg.functions[&entry]));
         }
@@ -436,7 +502,7 @@ pub fn recover_resolving<'c>(
                             .copied()
                             .filter(|b| {
                                 cfg.blocks[b].exits.iter().any(|e| {
-                let unknown_jump = matches!(e.kind, ExitKind::IndirectJump { slot }
+                let unknown_jump = matches!(e.kind, ExitKind::IndirectJump { slot, .. }
                     if slot.is_none_or(|s| !cfg.imports.contains_key(&s)))
                     && (cfg.jump_tables.get(b).is_none_or(BTreeSet::is_empty)
                         || cfg.incomplete_jump_tables.contains(b));
@@ -451,6 +517,10 @@ pub fn recover_resolving<'c>(
         for (site, mut resolution) in found {
             if resolution.limited {
                 cfg.recovery.table_limit_sites.insert(site);
+                cfg.recovery
+                    .limit_reasons
+                    .entry(site)
+                    .or_insert(LimitReason::TableEntries);
             }
             let is_call = cfg.blocks[&site]
                 .exits
@@ -559,9 +629,56 @@ pub fn recover_resolving<'c>(
             state.callback_entries,
         );
         if !changed {
+            finish_dispatch_exits(&mut cfg);
             return Ok(cfg);
         }
         previous = cfg;
+    }
+}
+
+/// A residual indirect jump whose target shape is a runtime dispatch (not a
+/// broken resolution) becomes that explicit exit kind, unless a table-entry
+/// limit cut the site. This keeps `unknown_indirect_jump` for genuine gaps and
+/// does not launder a limit into a data-dependence claim.
+fn finish_dispatch_exits(cfg: &mut Cfg) {
+    let resolved: BTreeSet<u64> = cfg
+        .jump_tables
+        .iter()
+        .filter(|(pc, targets)| !cfg.incomplete_jump_tables.contains(*pc) && !targets.is_empty())
+        .map(|(&pc, _)| pc)
+        .collect();
+    let table_limited = cfg.recovery.table_limit_sites.clone();
+    let mut converted = Vec::new();
+    for (&pc, block) in &mut cfg.blocks {
+        if resolved.contains(&pc) {
+            // The site's targets are complete; a callback-summary limit
+            // elsewhere in the graph is not a truncation of this site.
+            cfg.recovery.limit_reasons.remove(&pc);
+            continue;
+        }
+        if table_limited.contains(&pc) {
+            continue;
+        }
+        let block = std::sync::Arc::make_mut(block);
+        for exit in &mut block.exits {
+            let ExitKind::IndirectJump {
+                dispatch: Some(kind),
+                ..
+            } = exit.kind
+            else {
+                continue;
+            };
+            exit.kind = match kind {
+                DispatchKind::ComputedIndex => ExitKind::ComputedIndex,
+                DispatchKind::RegisterTarget => ExitKind::RegisterTarget,
+            };
+            converted.push(pc);
+        }
+    }
+    for pc in converted {
+        cfg.incomplete_jump_tables.remove(&pc);
+        cfg.jump_tables.remove(&pc);
+        cfg.recovery.limit_reasons.remove(&pc);
     }
 }
 
@@ -645,6 +762,12 @@ struct CallbackTargets {
     local: BTreeMap<u64, BTreeSet<u64>>,
     functions: BTreeMap<u64, BTreeSet<u64>>,
     limited: bool,
+    limit: Option<LimitReason>,
+}
+
+fn mark_limited(out: &mut CallbackTargets, reason: LimitReason) {
+    out.limited = true;
+    out.limit.get_or_insert(reason);
 }
 
 fn callback_targets(
@@ -655,20 +778,20 @@ fn callback_targets(
 ) -> Result<CallbackTargets, Error> {
     let depth_limit = opts.callback_depth_limit;
     let state_limit = opts.callback_state_limit;
-    let mut out = CallbackTargets {
-        limited: roots.len() > state_limit,
-        ..Default::default()
-    };
+    let mut out = CallbackTargets::default();
+    if roots.len() > state_limit {
+        mark_limited(&mut out, LimitReason::CallbackState);
+    }
     roots.truncate(state_limit);
     let mut work: VecDeque<_> = roots.into();
     let mut seen = HashSet::new();
     while let Some((site, at, arg, depth)) = work.pop_front() {
         if depth >= depth_limit {
-            out.limited = true;
+            mark_limited(&mut out, LimitReason::CallbackDepth);
             continue;
         }
         if seen.len() == state_limit {
-            out.limited = true;
+            mark_limited(&mut out, LimitReason::CallbackState);
             break;
         }
         if !seen.insert((site, at, arg.clone())) {
@@ -682,7 +805,7 @@ fn callback_targets(
                 break;
             }
             if summary_rounds == state_limit {
-                out.limited = true;
+                mark_limited(&mut out, LimitReason::CallbackState);
                 break;
             }
             let before = sites.lifted().len();
@@ -700,7 +823,7 @@ fn callback_targets(
         };
         let mut budget = state_limit;
         if !constants(&arg, read, targets.entry(site).or_default(), &mut budget) {
-            out.limited = true;
+            mark_limited(&mut out, LimitReason::CallbackState);
         }
         if !needs_entry(&arg) {
             continue;
@@ -729,7 +852,7 @@ fn callback_targets(
                 break;
             }
             if summary_rounds == state_limit {
-                out.limited = true;
+                mark_limited(&mut out, LimitReason::CallbackState);
                 break;
             }
             let before = sites.lifted().len();
@@ -745,7 +868,7 @@ fn callback_targets(
             .filter(|c| matches!(c.callee, Callee::Function(f) if f == at))
         {
             if seen.len() + work.len() >= state_limit {
-                out.limited = true;
+                mark_limited(&mut out, LimitReason::CallbackState);
                 break;
             }
             work.push_back((
@@ -756,7 +879,9 @@ fn callback_targets(
             ));
         }
     }
-    out.limited |= sites.analysis_limited();
+    if sites.analysis_limited() {
+        mark_limited(&mut out, LimitReason::CallbackState);
+    }
     Ok(out)
 }
 

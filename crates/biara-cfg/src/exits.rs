@@ -13,6 +13,16 @@ use biara_tcg::{Block, MemOp, Opcode, TempId, TempKind, Type, call_flags};
 
 use crate::arch::{ArchSpec, Regs};
 
+/// Why a residual indirect jump is a runtime dispatch, not a resolver gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchKind {
+    /// Address computed from an unconstrained index.
+    ComputedIndex,
+    /// Target register written outside the block (argument/returned pointer).
+    RegisterTarget,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ExitKind {
     /// Direct transfer: fallthrough, branch arm, or a jump to another function.
@@ -28,11 +38,32 @@ pub enum ExitKind {
         slot: Option<u64>,
     },
     Return,
+    /// A guest exception raised by the block (int3, into, bound, ud2, #UD).
+    /// The block does not continue.
+    Trap,
     /// pc computed at run time: jump tables, tail calls through pointers,
     /// PLT stubs (`slot` as for `IndirectCall`).
     IndirectJump {
         slot: Option<u64>,
+        /// If static resolution fails, this records why the residual is a
+        /// data-dependent dispatch rather than a broken indirect jump.
+        #[serde(default)]
+        dispatch: Option<DispatchKind>,
     },
+    /// A tail call through a function pointer read from object/global memory
+    /// (the vtable/method-pointer shape). The runtime dispatcher resolves it;
+    /// `slot` is a constant memory slot when known, `offset` the observed
+    /// object/slot offset.
+    PointerTailCall {
+        slot: Option<u64>,
+        offset: Option<i64>,
+    },
+    /// A jump whose target address is computed from an unconstrained index
+    /// (a computed goto or an unbounded table). Data-dependent dispatch.
+    ComputedIndex,
+    /// A tail call through a register written outside the block (an argument,
+    /// a returned pointer, or a trampoline). Data-dependent dispatch.
+    RegisterTarget,
     /// System call; resumes at `next`.
     Syscall {
         next: u64,
@@ -46,7 +77,12 @@ impl ExitKind {
             Self::Jump(t) => (Some(t), None),
             Self::Call { ret, .. } | Self::IndirectCall { ret, .. } => (None, Some(ret)),
             Self::Syscall { next } => (Some(next), None),
-            Self::Return | Self::IndirectJump { .. } => (None, None),
+            Self::Return
+            | Self::IndirectJump { .. }
+            | Self::PointerTailCall { .. }
+            | Self::ComputedIndex
+            | Self::RegisterTarget
+            | Self::Trap => (None, None),
         };
         a.into_iter().chain(b)
     }
@@ -60,8 +96,17 @@ impl std::fmt::Display for ExitKind {
             Self::IndirectCall { ret, slot: None } => write!(f, "call indirect -> {ret:#x}"),
             Self::IndirectCall { ret, slot: Some(s) } => write!(f, "call [{s:#x}] -> {ret:#x}"),
             Self::Return => write!(f, "return"),
-            Self::IndirectJump { slot: None } => write!(f, "jump indirect"),
-            Self::IndirectJump { slot: Some(s) } => write!(f, "jump [{s:#x}]"),
+            Self::Trap => write!(f, "trap"),
+            Self::IndirectJump { slot: None, .. } => write!(f, "jump indirect"),
+            Self::IndirectJump { slot: Some(s), .. } => write!(f, "jump [{s:#x}]"),
+            Self::PointerTailCall { slot, offset } => {
+                write!(f, "pointer tailcall")?;
+                if let Some(s) = slot { write!(f, " [{s:#x}]")?; }
+                if let Some(o) = offset { write!(f, " +{o:#x}")?; }
+                Ok(())
+            }
+            Self::ComputedIndex => write!(f, "computed-index dispatch"),
+            Self::RegisterTarget => write!(f, "register-target dispatch"),
             Self::Syscall { next } => write!(f, "syscall -> {next:#x}"),
         }
     }
@@ -85,6 +130,20 @@ enum Sym {
     Load(TempId, i64),
     /// Guest memory at a constant address.
     Mem(u64),
+    /// Address `load(Entry(base) + object) + slot`, used as a load address.
+    AddressPtr {
+        base: TempId,
+        object: i64,
+        slot: i64,
+    },
+    /// A value loaded through `AddressPtr` (the vtable/pointer-tail shape).
+    PointerTail {
+        base: TempId,
+        object: i64,
+        slot: i64,
+    },
+    /// A value loaded from a computed/unknown address.
+    UnknownLoad,
 }
 
 #[derive(Clone, PartialEq)]
@@ -122,6 +181,12 @@ pub fn insn_pcs(block: &Block) -> Vec<u64> {
         .filter(|op| op.opcode == Opcode::InsnStart)
         .map(|op| block.consts(op)[0])
         .collect()
+}
+
+/// Helpers that raise a guest exception and never return: int3, into, bound,
+/// ud2 and illegal encodings all lower to one of these.
+fn is_trap_helper(helper: &str) -> bool {
+    matches!(helper, "raise_exception" | "raise_interrupt" | "icebp")
 }
 
 /// The exits of `block`, and the constants it leaves for others to use:
@@ -213,6 +278,11 @@ pub(crate) fn classify(block: &Block, regs: &Regs, spec: &ArchSpec) -> (Vec<Exit
                             op: i,
                             kind: ExitKind::Jump(insn_end(block, i)),
                         });
+                    } else if is_trap_helper(&h.name) {
+                        exits.push(Exit {
+                            op: i,
+                            kind: ExitKind::Trap,
+                        });
                     }
                     cur = None;
                     continue;
@@ -264,6 +334,18 @@ pub(crate) fn classify(block: &Block, regs: &Regs, spec: &ArchSpec) -> (Vec<Exit
                     (Sym::Const(x), Sym::Entry(g, o)) if add => {
                         Sym::Entry(g, o.wrapping_add(sext(x, op.ty)))
                     }
+                    // `mov rax,[obj]; lea/add rax,[rax+slot]`: the next load
+                    // goes through the loaded pointer, not the object.
+                    (Sym::Load(g, o), Sym::Const(y)) if add => Sym::AddressPtr {
+                        base: g,
+                        object: o,
+                        slot: sext(y, op.ty),
+                    },
+                    (Sym::Const(y), Sym::Load(g, o)) if add => Sym::AddressPtr {
+                        base: g,
+                        object: o,
+                        slot: sext(y, op.ty),
+                    },
                     _ => Sym::Unknown,
                 };
             }
@@ -298,6 +380,19 @@ pub(crate) fn classify(block: &Block, regs: &Regs, spec: &ArchSpec) -> (Vec<Exit
                 st.temps[out[0] as usize] = match get(st, inp[0]) {
                     Sym::Entry(g, o) if bytes == regs.word => Sym::Load(g, o),
                     Sym::Const(a) if bytes == regs.word => Sym::Mem(a),
+                    Sym::Load(g, o) if bytes == regs.word => Sym::PointerTail {
+                        base: g,
+                        object: o,
+                        slot: 0,
+                    },
+                    Sym::AddressPtr { base, object, slot } if bytes == regs.word => {
+                        Sym::PointerTail {
+                            base,
+                            object,
+                            slot,
+                        }
+                    }
+                    Sym::Unknown => Sym::UnknownLoad,
                     _ => Sym::Unknown,
                 };
             }
@@ -389,6 +484,28 @@ fn exit_kind(st: &State, regs: &Regs, end: u64) -> ExitKind {
         Sym::Const(t) => ExitKind::Jump(t),
         _ if linked => ExitKind::IndirectCall { ret: end, slot },
         _ if returns => ExitKind::Return,
-        _ => ExitKind::IndirectJump { slot },
+        Sym::Load(_, o) => ExitKind::PointerTailCall {
+            slot: None,
+            offset: Some(o),
+        },
+        // A constant memory slot can be an import/GOT entry, whose
+        // noreturn semantics the CFG handles on `IndirectJump`. Leave it
+        // generic; only a load through an object pointer is a pointer tailcall.
+        Sym::Mem(a) => ExitKind::IndirectJump {
+            slot: Some(a),
+            dispatch: None,
+        },
+        Sym::PointerTail { object, slot, .. } => ExitKind::PointerTailCall {
+            slot: None,
+            offset: Some(object.wrapping_add(slot)),
+        },
+        Sym::UnknownLoad => ExitKind::IndirectJump {
+            slot,
+            dispatch: Some(DispatchKind::ComputedIndex),
+        },
+        Sym::Entry(..) | Sym::Unknown | Sym::AddressPtr { .. } => ExitKind::IndirectJump {
+            slot,
+            dispatch: Some(DispatchKind::RegisterTarget),
+        },
     }
 }

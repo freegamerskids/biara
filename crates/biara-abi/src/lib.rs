@@ -1681,6 +1681,12 @@ impl<'a> Ctx<'a> {
                     outs.push(Out::Leave(self.call(f.entry, None, st, abis, facts)))
                 }
             },
+            Some(ExitKind::Trap) => {}
+            Some(
+                ExitKind::PointerTailCall { .. }
+                | ExitKind::ComputedIndex
+                | ExitKind::RegisterTarget,
+            ) => outs.push(Out::Leave(st)),
             Some(ExitKind::Return) => outs.push(Out::Leave(st)),
             // An exit that classification did not reach: nothing known.
             None => {}

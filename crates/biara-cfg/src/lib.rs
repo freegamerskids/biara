@@ -56,7 +56,7 @@ pub trait RecoveryBackend: Translator {
 }
 
 impl RecoveryBackend for Libtcg {}
-pub use exits::{Exit, ExitKind, insn_pcs};
+pub use exits::{DispatchKind, Exit, ExitKind, insn_pcs};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -120,6 +120,21 @@ pub struct IndirectTargets {
     pub skipped: bool,
 }
 
+/// Which resolution limit truncated a site. The per-site map is monotone:
+/// once a site is truncated, a later exhaustive alternative does not clear it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitReason {
+    /// `table_entry_limit` cut a jump-table or indirect-target enumeration.
+    TableEntries,
+    /// `max_rounds` stopped the recover/resolve fixpoint.
+    Rounds,
+    /// `callback_depth_limit` stopped callback argument propagation.
+    CallbackDepth,
+    /// `callback_state_limit` stopped callback argument propagation.
+    CallbackState,
+}
+
 /// Recovery budgets and whether they prevented complete analysis. Resolver
 /// stages fill their own fields; block recovery records its translation budget.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -133,6 +148,20 @@ pub struct RecoveryStatus {
     pub callback_limit_reached: bool,
     pub callback_depth_limit: usize,
     pub callback_state_limit: usize,
+    /// Per-site truncation reason. Empty when no resolution limit cut a site.
+    #[serde(default)]
+    pub limit_reasons: BTreeMap<u64, LimitReason>,
+}
+
+impl RecoveryStatus {
+    /// True when no resolution budget truncated the fact set. Translation
+    /// failures and unresolved edges are separate, explicitly reported issues.
+    pub fn facts_admissible(&self) -> bool {
+        !self.block_limit_reached
+            && !self.resolution_limit_reached
+            && !self.callback_limit_reached
+            && self.table_limit_sites.is_empty()
+    }
 }
 
 /// A fact preventing recovery from being considered complete. Addresses of
@@ -209,7 +238,7 @@ impl Cfg {
                 _ => false,
             });
             let jump = block.exits.iter().any(|exit| match exit.kind {
-                ExitKind::IndirectJump { slot } => {
+                ExitKind::IndirectJump { slot, .. } => {
                     !slot.is_some_and(|s| self.imports.contains_key(&s))
                         && (self.incomplete_jump_tables.contains(&address)
                             || !self.jump_tables.contains_key(&address))
@@ -279,7 +308,7 @@ impl Cfg {
         match self.blocks.get(&entry)?.exits.as_slice() {
             [
                 Exit {
-                    kind: ExitKind::IndirectJump { slot: Some(s) },
+                    kind: ExitKind::IndirectJump { slot: Some(s), dispatch: None },
                     ..
                 },
             ] => self.imports.get(s).map(String::as_str),
@@ -345,6 +374,13 @@ pub struct Options {
     /// whose instructions run across one is a conflicting decode (junk
     /// reached through an opaque branch) and is not recovered.
     pub function_starts: BTreeSet<u64>,
+    /// Function body bounds from image metadata (unwind/chained unwind
+    /// ranges, sized symbols), sorted by start. Unlike `discovery.extents`,
+    /// these are available when only explicit entries are lifted, so cold
+    /// tails inside a known body can be decoded after the reachable CFG is
+    /// exhausted. Ranges with the same start are chained unwind records: the
+    /// outermost end wins.
+    pub function_extents: Vec<Range<u64>>,
 }
 
 /// Translation blocks recovered before stopping when the code size is not
@@ -376,6 +412,7 @@ impl Default for Options {
             imports: BTreeMap::new(),
             discovery: None,
             function_starts: BTreeSet::new(),
+            function_extents: Vec::new(),
         }
     }
 }
@@ -648,6 +685,12 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
             }
             dirty = self.affected(&BTreeSet::new());
         }
+        // A sized function body can contain cold code after its last
+        // reachable terminator. Decode that tail linearly and attach it to
+        // the owning function as addressable blocks with no predecessors;
+        // only a tail containing a direct transfer back into the same body
+        // is treated as code, so padding and data are not claimed.
+        self.cold_tails();
         // Functions whose entry never translated carry no information, and
         // blocks no function reaches any more (cut-off junk) are dropped.
         let blocks = &self.cfg.blocks;
@@ -671,6 +714,85 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
         });
         self.lib.checkpoint_cfg(&self.cfg)?;
         Ok(())
+    }
+
+    /// Attach cold code inside a known function body after the last block the
+    /// reachable CFG decoded. The tail is adopted only when it contains a
+    /// direct jump back into the body's extent: this is the dominant cold-tail
+    /// shape (a jump block after an `int3`), and it rejects padding, data and
+    /// unrelated bytes an unwind range can also cover.
+    fn cold_tails(&mut self) {
+        let opts = self.opts;
+        let extents: &[Range<u64>] = if !opts.function_extents.is_empty() {
+            &opts.function_extents
+        } else if let Some(discovery) = &opts.discovery {
+            &discovery.extents
+        } else {
+            return;
+        };
+        let mut extent_end: BTreeMap<u64, u64> = BTreeMap::new();
+        for range in extents {
+            extent_end
+                .entry(range.start)
+                .and_modify(|end| *end = (*end).max(range.end))
+                .or_insert(range.end);
+        }
+        let entries: Vec<u64> = self.cfg.functions.keys().copied().collect();
+        for entry in entries {
+            let Some(&end) = extent_end.get(&entry) else {
+                continue;
+            };
+            let Some(function) = self.cfg.functions.get(&entry) else {
+                continue;
+            };
+            let last = function
+                .blocks
+                .iter()
+                .filter_map(|pc| self.cfg.blocks.get(pc))
+                .map(|block| block.end())
+                .max();
+            let Some(mut pc) = last else {
+                continue;
+            };
+            let mut added = Vec::new();
+            let mut has_jump = false;
+            while pc < end {
+                if pc != entry && self.opts.function_starts.contains(&pc) {
+                    break;
+                }
+                if pc != entry && self.cfg.functions.contains_key(&pc) {
+                    break;
+                }
+                if self.cfg.blocks.contains_key(&pc) {
+                    break;
+                }
+                if !self.translate(pc, 0) {
+                    break;
+                }
+                let Some(block) = self.cfg.blocks.get(&pc) else {
+                    break;
+                };
+                let next = block.end();
+                if next <= pc || next > end {
+                    self.cfg.blocks.remove(&pc);
+                    break;
+                }
+                has_jump |= block.exits.iter().any(|exit| {
+                    matches!(exit.kind, ExitKind::Jump(target) if target >= entry && target < end)
+                });
+                added.push(pc);
+                pc = next;
+            }
+            if has_jump {
+                if let Some(function) = self.cfg.functions.get_mut(&entry) {
+                    function.blocks.extend(added);
+                }
+            } else {
+                for pc in added {
+                    self.cfg.blocks.remove(&pc);
+                }
+            }
+        }
     }
 
     /// Blocks of the function at `entry`, under the current knowledge of
@@ -699,7 +821,7 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                 let fns = &self.cfg.functions;
                 match kind {
                     ExitKind::Jump(t) => jump(fns, entry, t, &mut f.tail_calls, work),
-                    ExitKind::IndirectJump { slot } => {
+                    ExitKind::IndirectJump { slot, .. } => {
                         if let Some(ts) = self.opts.jump_tables.get(&a) {
                             for &t in ts {
                                 jump(fns, entry, t, &mut f.tail_calls, work);
@@ -714,6 +836,9 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                         }
                     }
                     ExitKind::Return => *has_return = true,
+                    ExitKind::PointerTailCall { .. }
+                    | ExitKind::ComputedIndex
+                    | ExitKind::RegisterTarget => *has_return = true,
                     ExitKind::Call { target, ret } => {
                         f.calls.insert(target);
                         if self.callee_returns(target) {
@@ -898,7 +1023,7 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
             && matches!(
                 self.cfg.blocks[&pc].exits.as_slice(),
                 [Exit {
-                    kind: ExitKind::IndirectJump { slot: Some(s) },
+                    kind: ExitKind::IndirectJump { slot: Some(s), dispatch: None },
                     ..
                 }] if self.opts.imports.contains_key(s)
             )
@@ -1501,4 +1626,99 @@ mod tests {
             assert!(!cfg.blocks.contains_key(&(BASE + 6)));
         });
     }
+
+    #[test]
+    fn traps_are_distinct_from_broken_blocks() {
+        with_lib(|lib| {
+            // int3; ret; ud2; ret
+            let bytes = [0xcc, 0xc3, 0x0f, 0x0b, 0xc3];
+            let cfg = recover(
+                lib,
+                |pc| code_at(&bytes, pc),
+                [BASE, BASE + 2],
+                &Options::default(),
+            )
+            .unwrap();
+            for address in [BASE, BASE + 2] {
+                assert_eq!(cfg.blocks[&address].exits.len(), 1);
+                assert_eq!(cfg.blocks[&address].exits[0].kind, ExitKind::Trap);
+            }
+            assert!(!cfg.functions[&BASE].returns);
+        });
+    }
+
+
+    /// The issue-10 repro: a sized function ends in `ret; int3`, then a
+    /// cold block that jumps back to the entry. The reachable CFG stops at
+    /// `ret`, but the cold block is addressable code inside the unwind range
+    /// and must be attached to the owning function with no predecessor.
+    #[test]
+    fn cold_tail_inside_unwind_range_is_decoded() {
+        with_lib(|lib| {
+            let bytes: &[u8] = &[
+                0x53, // push rbx
+                0x48, 0x83, 0xec, 0x20, // sub rsp, 0x20
+                0x89, 0xc8, // mov eax, ecx
+                0x48, 0x83, 0xc4, 0x20, // add rsp, 0x20
+                0x5b, // pop rbx
+                0xc3, // ret
+                0xcc, // int3 (unreachable marker/padding)
+                0x31, 0xc0, // xor eax, eax
+                0xeb, 0xee, // jmp BASE (cold block, no incoming edge)
+            ];
+            let opts = Options {
+                function_starts: BTreeSet::from([BASE]),
+                function_extents: vec![BASE..BASE + 0x12],
+                ..Default::default()
+            };
+            let cfg = recover(lib, |pc| code_at(bytes, pc), [BASE], &opts).unwrap();
+            let function = &cfg.functions[&BASE];
+            assert_eq!(
+                function.blocks,
+                BTreeSet::from([BASE, BASE + 13, BASE + 14])
+            );
+            let trap = &cfg.blocks[&(BASE + 13)];
+            assert!(trap.exits.iter().any(|exit| exit.kind == ExitKind::Trap));
+            let cold = &cfg.blocks[&(BASE + 14)];
+            assert_eq!(cold.end(), BASE + 0x12);
+            assert!(
+                cold.exits
+                    .iter()
+                    .any(|exit| exit.kind == ExitKind::Jump(BASE))
+            );
+            assert_eq!(
+                function
+                    .blocks
+                    .iter()
+                    .filter_map(|pc| cfg.blocks.get(pc))
+                    .map(|block| block.end())
+                    .max(),
+                Some(BASE + 0x12)
+            );
+            let predecessors: BTreeSet<u64> = cfg
+                .blocks
+                .values()
+                .flat_map(|block| block.exits.iter())
+                .flat_map(|exit| exit.kind.local_successors())
+                .collect();
+            assert!(!predecessors.contains(&(BASE + 14)));
+        });
+    }
+
+    /// An `int3` run that merely pads the remaining unwind range is not code.
+    #[test]
+    fn padding_after_last_terminator_is_not_attached_as_a_cold_tail() {
+        with_lib(|lib| {
+            let bytes: &[u8] = &[0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc];
+            let opts = Options {
+                function_starts: BTreeSet::from([BASE]),
+                function_extents: vec![BASE..BASE + bytes.len() as u64],
+                ..Default::default()
+            };
+            let cfg = recover(lib, |pc| code_at(bytes, pc), [BASE], &opts).unwrap();
+            assert_eq!(cfg.functions[&BASE].blocks, BTreeSet::from([BASE]));
+            assert!(cfg.blocks.keys().all(|&pc| pc == BASE));
+        });
+    }
+
 }

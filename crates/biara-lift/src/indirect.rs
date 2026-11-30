@@ -160,7 +160,7 @@ fn resolve_site(
         // it; failing that, the value's own definition may bound it (a mask
         // is always within its mask), which needs no guard at all.
         let base = edges
-            .guard_range(n, call_block)
+            .relative_guard_range(n, call_block)
             .or_else(|| edges.defined_range(n))
             .unwrap_or_else(|| ConstantRange::full(width));
         let r = edges.refine(n, call, base);
@@ -183,9 +183,9 @@ fn resolve_site(
                 matches!(
                     f.inst(c),
                     Some(Inst::Bin { op: BinOp::Shl, lhs, .. })
-                        if edges.same_under_casts(*lhs, n)
+                        if edges.relative_same_under_casts(*lhs, n)
                 )
-            }) || edges.guard_range(n, call_block).is_some());
+            }) || edges.relative_guard_range(n, call_block).is_some());
         let candidate: (ValueId, ConstantRange, u64) = if !(r.full || r.width == 0) {
             let span = (r.hi.wrapping_sub(r.lo) & m).wrapping_add(1);
             let step = stride_of(f, n).max(1);

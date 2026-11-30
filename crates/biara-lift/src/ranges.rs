@@ -191,6 +191,137 @@ impl<'f> EdgeRanges<'f> {
         None
     }
 
+    /// Whether a guard compares a value to a reload of the same guest slot,
+    /// including the x86 `and(lshr(reg, 0), 0xffffffff)` shape. This is used
+    /// only by the relative-table resolver; call-argument inference keeps the
+    /// stricter [`Self::same_under_casts`] so unrelated reloads cannot merge.
+    pub fn relative_same_under_casts(&self, a: ValueId, b: ValueId) -> bool {
+        let a = self.relative_peel(a);
+        let b = self.relative_peel(b);
+        a == b
+            || matches!(
+                (self.f.inst(a), self.f.inst(b)),
+                (
+                    Some(Inst::Load { ptr: pa, .. }),
+                    Some(Inst::Load { ptr: pb, .. })
+                ) if pa == pb
+            )
+    }
+
+    /// A guard on any relative-equivalent reload also bounds `value`.
+    pub fn relative_guard_range(
+        &self,
+        value: ValueId,
+        block: BlockId,
+    ) -> Option<ConstantRange> {
+        if let Some(range) = self.guard_range(value, block) {
+            return Some(range);
+        }
+        for (i, _) in self.f.values.iter().enumerate() {
+            let other = ValueId(i as u32);
+            if other == value || !self.relative_same_under_casts(value, other) {
+                continue;
+            }
+            if let Some(range) = self.guard_range(other, block) {
+                return Some(range);
+            }
+        }
+        None
+    }
+
+    fn relative_peel(&self, mut v: ValueId) -> ValueId {
+        for _ in 0..12 {
+            match self.f.inst(v) {
+                Some(Inst::Zext { value, .. })
+                | Some(Inst::Sext { value, .. })
+                | Some(Inst::Trunc { value, .. })
+                | Some(Inst::Cast { value, .. }) => v = *value,
+                Some(Inst::Load { ptr, .. }) => match self.relative_store_into(*ptr, v) {
+                    Some(w) => v = w,
+                    None => return v,
+                },
+                Some(Inst::Bin {
+                    op: BinOp::Lshr,
+                    lhs,
+                    rhs,
+                    ..
+                }) if self.const_value(*rhs) == Some(0) => v = *lhs,
+                Some(Inst::Bin {
+                    op: BinOp::And,
+                    lhs,
+                    rhs,
+                    ..
+                }) => match (self.const_value(*lhs), self.const_value(*rhs)) {
+                    (_, Some(0xffff_ffff)) => v = *lhs,
+                    (Some(0xffff_ffff), _) => v = *rhs,
+                    _ => return v,
+                },
+                _ => return v,
+            }
+        }
+        v
+    }
+
+    fn relative_store_into(&self, slot: ValueId, at: ValueId) -> Option<ValueId> {
+        fn is_slot(f: &Function, v: ValueId) -> bool {
+            match f.inst(v) {
+                Some(Inst::Alloca { .. }) => true,
+                Some(Inst::Gep { base, .. }) => is_slot(f, *base),
+                _ => false,
+            }
+        }
+        if !is_slot(self.f, slot) {
+            return None;
+        }
+        fn store_in(
+            f: &Function,
+            slot: ValueId,
+            block: BlockId,
+            at: Option<ValueId>,
+        ) -> Option<ValueId> {
+            let insts = &f.blocks[block.0 as usize].insts;
+            let end = match at {
+                Some(a) => insts.iter().position(|&i| i == a)?,
+                None => insts.len(),
+            };
+            insts[..end].iter().rev().find_map(|&i| match f.inst(i) {
+                Some(Inst::Store { ptr, value, .. }) if *ptr == slot => Some(*value),
+                _ => None,
+            })
+        }
+        let b = self.block_of(at)?;
+        if let Some(v) = store_in(self.f, slot, b, Some(at)) {
+            return Some(v);
+        }
+        let mut seen = vec![b];
+        let mut pending = vec![b];
+        let mut agreed = None;
+        while let Some(block) = pending.pop() {
+            let entry = Some(block) == self.f.entry;
+            if let Some(v) = store_in(self.f, slot, block, None) {
+                match agreed {
+                    None => agreed = Some(v),
+                    Some(a) if a == v => {}
+                    Some(_) => return None,
+                }
+                if entry {
+                    break;
+                }
+                continue;
+            }
+            if entry {
+                return None;
+            }
+            for &p in &self.f.blocks[block.0 as usize].preds {
+                if !seen.contains(&p) {
+                    seen.push(p);
+                    pending.push(p);
+                }
+            }
+        }
+        agreed
+    }
+
     /// Refine `value`'s range at `ctx` given the baseline `base`. Returns the
     /// intersection when non-empty and inside `base`, else `base`.
     pub fn refine(&self, value: ValueId, ctx: ValueId, base: ConstantRange) -> ConstantRange {

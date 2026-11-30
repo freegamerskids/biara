@@ -1107,7 +1107,13 @@ fn normalize(cfg: &Cfg, entry: u64, image: Option<&Image>) -> (Code, Vec<Compari
                     a
                 }
                 ExitKind::Return => vec![Atom::Tag("return".into())],
-                ExitKind::IndirectJump { slot } => {
+                ExitKind::Trap => vec![Atom::Tag("trap".into())],
+                ExitKind::PointerTailCall { .. } => {
+                    vec![Atom::Tag("pointer_tailcall".into())]
+                }
+                ExitKind::ComputedIndex => vec![Atom::Tag("computed_index".into())],
+                ExitKind::RegisterTarget => vec![Atom::Tag("register_target".into())],
+                ExitKind::IndirectJump { slot, .. } => {
                     let mut a = vec![Atom::Tag("indirect-jump".into())];
                     if let Some(import) = slot.and_then(|s| cfg.imports.get(&s)) {
                         a.push(Atom::Import(import.clone()));

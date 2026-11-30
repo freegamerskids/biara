@@ -378,7 +378,12 @@ fn exit_targets(kind: ExitKind) -> impl Iterator<Item = u64> {
         ExitKind::Call { target, ret } => (Some(target), Some(ret)),
         ExitKind::IndirectCall { ret, .. } => (None, Some(ret)),
         ExitKind::Syscall { next } => (Some(next), None),
-        ExitKind::Return | ExitKind::IndirectJump { .. } => (None, None),
+        ExitKind::Return
+        | ExitKind::IndirectJump { .. }
+        | ExitKind::PointerTailCall { .. }
+        | ExitKind::ComputedIndex
+        | ExitKind::RegisterTarget
+        | ExitKind::Trap => (None, None),
     };
     a.into_iter().chain(b)
 }

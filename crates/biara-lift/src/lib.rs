@@ -190,7 +190,21 @@ pub fn lift<'ctx>(
     name_of: &dyn Fn(u64) -> Option<String>,
     module_name: &str,
 ) -> Result<Module<'ctx>, Error> {
-    lift_with(cx, machine, info, cfg, abis, name_of, module_name, None)
+    lift_with(cx, machine, info, cfg, abis, name_of, module_name, None, false)
+}
+
+/// Like [`lift`], but for executable LLVM output: keep call boundaries and
+/// send an escaped call return through `biara.dispatch`.
+pub fn lift_executable<'ctx>(
+    cx: &'ctx Context,
+    machine: &TargetMachine,
+    info: &ContextInfo,
+    cfg: &Cfg,
+    abis: Option<&BTreeMap<u64, FunctionAbi>>,
+    name_of: &dyn Fn(u64) -> Option<String>,
+    module_name: &str,
+) -> Result<Module<'ctx>, Error> {
+    lift_with(cx, machine, info, cfg, abis, name_of, module_name, None, true)
 }
 
 /// A module for an analysis rather than for running.
@@ -213,6 +227,7 @@ fn lift_with<'ctx>(
     name_of: &dyn Fn(u64) -> Option<String>,
     module_name: &str,
     analysis: Option<Analysis>,
+    dispatch_escapes: bool,
 ) -> Result<Module<'ctx>, Error> {
     let module = cx.create_module(module_name);
     module.set_triple(&machine.get_triple());
@@ -224,6 +239,8 @@ fn lift_with<'ctx>(
     // env never escapes lifted code: guest pointers (inttoptr) cannot reach
     // it, so stores to guest memory do not clobber registers in env.
     let no_capture = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("captures"), 0);
+    // Keep lifted call boundaries and the dispatcher visible after -O2.
+    let noinline = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("noinline"), 0);
     let declare = |name: &str| {
         let f = module.add_function(name, fn_ty, None);
         f.get_nth_param(0).unwrap().set_name("env");
@@ -255,10 +272,21 @@ fn lift_with<'ctx>(
         .map(|&e| {
             let f = declare(&name_of(e).unwrap_or_else(|| format!("sub_{e:x}")));
             f.add_attribute(AttributeLoc::Param(0), noalias);
+            if dispatch_escapes {
+                // Keep call boundaries in executable lifted code; LLVM's
+                // inliner otherwise merges a callee's return paths into the
+                // caller's return block and drops the caller's epilogue.
+                f.add_attribute(AttributeLoc::Function, noinline);
+            }
             (e, f)
         })
         .collect();
     let dispatch = declare(DISPATCH);
+    if dispatch_escapes {
+        // Escaped returns hand the guest pc to the dispatcher; inlining it
+        // would merge the escape back into the caller's return block.
+        dispatch.add_attribute(AttributeLoc::Function, noinline);
+    }
     let run = declare(RUN);
     let syscall = declare(SYSCALL);
     let target_marker = analysis
@@ -382,6 +410,7 @@ fn lift_with<'ctx>(
             imports: &cfg.imports,
             target_marker,
             return_marker,
+            dispatch_escapes,
             globals,
             modified: &modified,
             spec,
@@ -529,18 +558,22 @@ fn load_pc<'ctx>(
     Ok(b.build_load(ty, ptr, "pc")?.into_int_value())
 }
 
-/// Link the helper bitcode at `path` into `module`. Helpers become internal
-/// so that optimisation inlines the used ones and drops the rest.
-/// Helper linking reads LLVM *bitcode*, a format that only LLVM's reader can
-/// decode. Without LLVM it cannot be done at all, so this reports exactly that
-/// rather than silently producing a module with unresolved helpers.
+/// Accept the QEMU helper bitcode for a consumer that links it externally.
+///
+/// biara no longer reads LLVM bitcode itself. The lifted module already
+/// declares every QEMU helper it calls with the name and signature in the
+/// pinned `helpers-*.bc`; `--link-helpers` remains a compatibility switch so
+/// recomp-link's existing command line keeps working, while the helper
+/// definitions are supplied by that bitcode (or an object compiled from it)
+/// at the final link. Nothing is merged into the textual module here.
 pub fn link_helpers(_module: &Module<'_>, path: &Path) -> Result<(), Error> {
-    Err(Error::Llvm(format!(
-        "cannot link helper bitcode {}: reading LLVM bitcode needs LLVM, which is no longer a \
-         dependency. Supply helper definitions as C source (compiled together with the emitted \
-         C) or drop --link-helpers.",
-        path.display()
-    )))
+    if !path.is_file() {
+        return Err(Error::Llvm(format!(
+            "helper bitcode {} does not exist",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Canonicalize (see `memory`), run LLVM's `default<O{level}>` pipeline, then
@@ -555,5 +588,11 @@ pub fn optimize(module: &Module<'_>, machine: &TargetMachine, level: u8) -> Resu
             machine,
             PassBuilderOptions::create(),
         )
-        .map_err(|e| Error::Llvm(e.to_string()))
+        .map_err(|e| Error::Llvm(e.to_string()))?;
+    module.update(|m| {
+        for f in &mut m.module.functions {
+            biara_ir::pass::sink_dominance(f);
+        }
+    });
+    Ok(())
 }

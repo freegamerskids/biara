@@ -72,6 +72,8 @@ pub(crate) struct Targets<'m, 'ctx> {
     pub target_marker: Option<FunctionValue<'ctx>>,
     /// Analysis-only guest return boundary; reads env without changing it.
     pub return_marker: Option<FunctionValue<'ctx>>,
+    /// Emit a dispatcher call on a call that returns to a different pc.
+    pub dispatch_escapes: bool,
     /// Guest registers (TCG globals in env) promoted to function-local
     /// slots, synchronised with env around calls and returns.
     pub globals: BTreeMap<TempId, Promoted<'ctx>>,
@@ -339,8 +341,19 @@ impl<'a, 'ctx> Lowering<'a, 'ctx> {
             Some(ExitKind::IndirectCall { ret, slot }) => {
                 self.indirect_call(ret, slot.is_none_or(|s| !t.imports.contains_key(&s)))?;
             }
-            Some(ExitKind::IndirectJump { slot }) => {
+            Some(ExitKind::IndirectJump { slot, .. }) => {
                 self.indirect_jump(slot.is_none_or(|s| !t.imports.contains_key(&s)))?
+            }
+            Some(
+                ExitKind::PointerTailCall { .. }
+                | ExitKind::ComputedIndex
+                | ExitKind::RegisterTarget,
+            ) => {
+                // The target is data-dependent. Hand the current guest pc to
+                // the runtime dispatcher; if it returns, this function returns.
+                self.sync_out()?;
+                call(t.dispatch)?;
+                self.b.build_return(None)?;
             }
             Some(ExitKind::Syscall { next }) => {
                 self.sync_out()?;
@@ -355,6 +368,12 @@ impl<'a, 'ctx> Lowering<'a, 'ctx> {
                         self.b.build_return(None)?
                     }
                 };
+            }
+            Some(ExitKind::Trap) => {
+                // Keep the architectural state and leave the host function;
+                // the trap remains visible as ExitKind::Trap in the CFG.
+                self.sync_out()?;
+                self.b.build_return(None)?;
             }
             Some(ExitKind::Return) | None => {
                 self.sync_out()?;
@@ -496,6 +515,16 @@ impl<'a, 'ctx> Lowering<'a, 'ctx> {
         self.b.build_conditional_branch(back, bb, escape)?;
         self.tag()?;
         self.b.position_at_end(escape);
+        // A callee that returned to a different pc escapes. A plain host
+        // return here would look like a guest return and consumers would
+        // restore stack/nonvolatile state the callee skipped. Analysis/C
+        // modules keep the historical plain return so shared-memory callback
+        // summaries and layout inference are not perturbed.
+        if self.targets.dispatch_escapes {
+            self.sync_out()?;
+            self.b
+                .build_call(self.targets.dispatch, &[self.env.into()], "")?;
+        }
         self.b.build_return(None)?;
         Ok(())
     }

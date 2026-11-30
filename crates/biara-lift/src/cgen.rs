@@ -1231,6 +1231,10 @@ struct CalleeRef {
     name: String,
     decl: bool,
     ty: FuncType,
+    /// C types the callee declares for its parameters. A frame address is
+    /// emitted as an integer, so it needs the callee's own `struct sN *` here
+    /// to convert; `ty` alone only says `ptr`.
+    c_params: std::collections::BTreeMap<u32, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1697,6 +1701,25 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
         ))
     }
 
+    /// The C type the callee declares for formal `k`, from the same two
+    /// sources its own signature is built from: a `biara.c_type` spelling, or
+    /// the struct layout an argument binding names. Empty when neither applies.
+    ///
+    /// A call argument has to be converted to this, not to the callee's IR
+    /// type: a frame address prints as an integer, and an integer passed to a
+    /// parameter the callee declares `struct sN *` is rejected by clang with
+    /// -Wint-conversion.
+    fn callee_param_type(&self, callee: Option<&CalleeRef>, k: usize) -> Option<String> {
+        let c = callee?;
+        let f = self.module.function(&c.name)?;
+        if k >= f.params.len() {
+            return None;
+        }
+        self.declared_param(&f.attrs, f.params.len(), k)
+            .filter(|d| !d.is_empty())
+            .or_else(|| self.inferred_param_type(&f.attrs, k))
+    }
+
     fn cty_of(&self, f: &Function, v: ValueId) -> String {
         if let Some(t) = self.callback_type(v) {
             return t;
@@ -1879,6 +1902,22 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
         format!("((uint8_t *)&{} + {})", var, num(off))
     }
 
+    /// The name of the CPU-state field a `bytes`-wide access at `off` (relative
+    /// to `biara_cpu`) lands on, if it covers exactly one named field.
+    ///
+    /// `CpuField::off` is env-relative and `emit_cpu_state` adds the margin, so
+    /// the margin is added here too, putting both sides on the `biara_cpu`
+    /// basis the access uses. The width must match as well: a partial read of a
+    /// field is not that field.
+    fn cpu_field_at(&self, off: i64, bytes: u32) -> Option<String> {
+        let margin = self.opts.margin as i64;
+        self.opts
+            .cpu
+            .iter()
+            .find(|c| c.off + margin == off && c.bytes == bytes)
+            .map(|c| ident(&c.name))
+    }
+
     /// Copied data holding `off` (whole access inside one symbol), if any.
     fn data_at(&self, off: u64, bytes: u32) -> Option<&DataSym> {
         if bytes == 0 {
@@ -1922,6 +1961,15 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 Root::Value(v) if self.is_alloca(f, v) => self.name(v),
                 _ => "biara_cpu".to_string(),
             };
+            // A CPU-state access that lands exactly on a named field is written
+            // as that field: `biara_cpu.cc_dst`, not a byte cast at an offset.
+            // The field offsets already include the margin, so this only
+            // matches when `b.off` is the access's position in `biara_cpu`.
+            if b.root == Root::Cpu
+                && let Some(field) = self.cpu_field_at(b.off, bytes)
+            {
+                return (format!("{var}.{field}"), raw);
+            }
             if b.off == 0 {
                 return (format!("*({} *)&{}", raw, var), raw);
             }
@@ -2726,6 +2774,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 name: name.to_string(),
                 decl: f.entry.is_none() && f.blocks.is_empty(),
                 ty: f.ty.clone(),
+                c_params: f.attrs.c_params.clone(),
             });
         }
         if let Some(d) = self.module.decl(name) {
@@ -2733,6 +2782,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 name: name.to_string(),
                 decl: true,
                 ty: d.ty.clone(),
+                c_params: d.attrs.c_params.clone(),
             });
         }
         None
@@ -2925,10 +2975,6 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 }
             }
             let mut to = match callee {
-                Some(c) if !c.decl && k < c.ty.params.len() => {
-                    let t = c.ty.params[k].clone();
-                    self.cty(&t)
-                }
                 Some(c) if k < c.ty.params.len() => {
                     let t = c.ty.params[k].clone();
                     self.cty(&t)
@@ -2938,6 +2984,12 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     self.cty(&t)
                 }
             };
+            // The callee's own signature can name a sharper C type than its IR
+            // signature (`struct sN *` for a struct-bound parameter). Convert
+            // to that, the way the callee declares it.
+            if let Some(d) = self.callee_param_type(callee, k) {
+                to = d;
+            }
             if callee.is_none() {
                 to = self.cty_of(f, *a);
                 if let Some(name) = self.callback_type(callee_v) {
@@ -3033,7 +3085,22 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     return format!("{}(0)", fn_name(name, c.decl));
                 }
             }
-            let argtext = self.call_args(f, callv, cr.as_ref());
+            let mut argtext = self.call_args(f, callv, cr.as_ref());
+            // A known prototype fixes the argument count, but a guest can pass
+            // fewer: glibc's `__libc_start_main` takes `stack_end` as its
+            // seventh argument and many guests stop at six. The declaration is
+            // the ABI-true one, so fill the tail with zeroes instead of letting
+            // clang reject the call for having too few arguments.
+            if let Some(p) = cr.as_ref().and_then(|c| self.prototype(&c.name)) {
+                if !p.variadic && args.len() < p.args.len() {
+                    for k in args.len()..p.args.len() {
+                        if !argtext.is_empty() {
+                            argtext.push_str(", ");
+                        }
+                        argtext.push_str(&conv("0", "uint64_t", p.args[k]));
+                    }
+                }
+            }
             let mut result = format!("{}({})", fn_name(name, cr.as_ref().map(|c| c.decl).unwrap_or(true)), argtext);
             if let Some(c) = &cr {
                 if let Some(p) = self.prototype(&c.name) {
@@ -4604,6 +4671,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 name: d.name.clone(),
                 decl: true,
                 ty: d.ty.clone(),
+                c_params: d.attrs.c_params.clone(),
             };
             let ret = self.import_result_ty(&cr, p);
             let mut args = p.args.join(", ");
@@ -4661,6 +4729,7 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                     name: name.clone(),
                     decl: true,
                     ty: f.ty.clone(),
+                    c_params: f.attrs.c_params.clone(),
                 };
                 let ret = self.import_result_ty(&cr, p);
                 let mut s = format!("{} {}({}", ret, fn_name(&name, true), {
@@ -5380,7 +5449,17 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 }
             }
             let ty = ftypes.get(i).cloned().unwrap_or(Type::Void);
-            let cty = self.cty(&ty);
+            // The guest's formal can be declared `struct sN *`; convert to the
+            // type the function is declared with, not its IR type, or clang
+            // rejects the call with -Wint-conversion.
+            let declared = self
+                .declared_param(&f.attrs, f.params.len(), i)
+                .filter(|d| !d.is_empty())
+                .or_else(|| self.inferred_param_type(&f.attrs, i));
+            let cty = match declared {
+                Some(d) => d,
+                None => self.cty(&ty),
+            };
             if !args.is_empty() {
                 args.push_str(", ");
             }

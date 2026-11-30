@@ -1,0 +1,23 @@
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2904,6 +2904,20 @@
+ 
+ static inline void gen_pinsr(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
+ {
++    /*
++     * VEX is not encodable for the MMX form of PINSRW: VEX.pp=00 selects the
++     * shared 0F C4 entry, whose operands are P/Q (MMX), but a VEX prefix can
++     * only name XMM/YMM registers. vector_len() sees an MMX entry with no
++     * 66/F2/F3 bit and returns 8, and the cross-register store below asserted
++     * vec_len == 16 on guest bytes an indirect branch can point at. Reject the
++     * encoding instead of asserting, as gen_binary_int_sse already does for
++     * the other MMX/SSE pairs.
++     */
++    if ((s->prefix & PREFIX_VEX) && !(s->prefix & PREFIX_DATA)) {
++        gen_illegal_opcode(s);
++        return;
++    }
++
+     int vec_len = vector_len(s, decode);
+     int mask = (vec_len >> ot) - 1;
+     int val = decode->immediate & mask;

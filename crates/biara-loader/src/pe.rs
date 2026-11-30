@@ -200,10 +200,16 @@ where
         return Vec::new();
     };
     let size = dir.size.get(LE) as usize;
+    // The declared directory is read whole. A fixed one MiB prefix here dropped
+    // a contiguous tail of unwind records on large images (87,381 of 90,000 in
+    // the reported repro), so those functions were only recovered if a call or
+    // jump from seeded code happened to reach them. `data.get(..size)` still
+    // returns None when the directory claims more than the section backs, which
+    // keeps the conservative "seed nothing" behaviour for truncated input.
     let Some(data) = file
         .section_table()
         .pe_data_at(file.data(), dir.virtual_address.get(LE))
-        .and_then(|data| data.get(..size.min(1 << 20)))
+        .and_then(|data| data.get(..size))
     else {
         return Vec::new();
     };

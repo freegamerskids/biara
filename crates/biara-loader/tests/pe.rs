@@ -111,6 +111,63 @@ fn base_of(bytes: &[u8]) -> u64 {
 
 const GUARD_DIRECTORY: usize = 0x600;
 
+/// PE32+ with `records` 12-byte `RUNTIME_FUNCTION` records at RVA 0x2000.
+///
+/// The directory is built at real size so a fixed-prefix read is visibly
+/// wrong: 90,000 records is 1,080,000 bytes, larger than one MiB.
+fn pdata_image(records: u32) -> Vec<u8> {
+    const RDATA_RVA: usize = 0x2000;
+    const RDATA_FILE: usize = 0x400;
+    let dir_bytes = records as usize * 12;
+    // Keep `.rdata` file-backed for the whole directory, page-aligning the raw
+    // size the way a linker would.
+    let rdata_size = (dir_bytes + 0xfff) & !0xfff;
+    let mut bytes = vec![0; RDATA_FILE + rdata_size];
+    word(&mut bytes, 0, 0x5a4d);
+    dword(&mut bytes, 0x3c, 0x80);
+    dword(&mut bytes, 0x80, 0x4550);
+    word(&mut bytes, 0x84, 0x8664);
+    word(&mut bytes, 0x86, 2);
+    word(&mut bytes, 0x94, 240);
+    word(&mut bytes, 0x96, 0x2022);
+    let opt = 0x98;
+    word(&mut bytes, opt, 0x20b);
+    dword(&mut bytes, opt + 4, 0x200);
+    dword(&mut bytes, opt + 8, 0x200);
+    qword(&mut bytes, opt + 24, 0x180000000);
+    dword(&mut bytes, opt + 32, 0x1000);
+    dword(&mut bytes, opt + 36, 0x200);
+    dword(&mut bytes, opt + 56, 0x3000);
+    dword(&mut bytes, opt + 60, 0x200);
+    let dirs = opt + 112;
+    dword(&mut bytes, dirs - 4, 16);
+    // Exception directory (index 3): the whole record table.
+    dword(&mut bytes, dirs + 3 * 8, RDATA_RVA as u32);
+    dword(&mut bytes, dirs + 3 * 8 + 4, dir_bytes as u32);
+    let text = opt + 240;
+    bytes[text..text + 5].copy_from_slice(b".text");
+    dword(&mut bytes, text + 8, 0x200);
+    dword(&mut bytes, text + 12, 0x1000);
+    dword(&mut bytes, text + 16, 0x200);
+    dword(&mut bytes, text + 20, 0x200);
+    dword(&mut bytes, text + 36, 0x60000020);
+    let data = text + 40;
+    bytes[data..data + 6].copy_from_slice(b".rdata");
+    dword(&mut bytes, data + 8, rdata_size as u32);
+    dword(&mut bytes, data + 12, RDATA_RVA as u32);
+    dword(&mut bytes, data + 16, rdata_size as u32);
+    dword(&mut bytes, data + 20, RDATA_FILE as u32);
+    dword(&mut bytes, data + 36, 0x40000040);
+    for i in 0..records {
+        let start = 0x1000 + i * 0x10;
+        let offset = RDATA_FILE + i as usize * 12;
+        dword(&mut bytes, offset, start);
+        dword(&mut bytes, offset + 4, start + 0x10);
+        dword(&mut bytes, offset + 8, 0);
+    }
+    bytes
+}
+
 fn guard_layout(magic: u16) -> (usize, usize, usize, usize, usize) {
     if magic == 0x20b {
         (0x98 + 112, 128, 136, 144, 148)
@@ -379,4 +436,25 @@ fn truncated_exception_directory_does_not_invent_function_starts() {
         Image::parse(bytes),
         Err(biara_loader::Error::Malformed(_))
     ));
+}
+
+/// A `.pdata` directory larger than one MiB must be read whole. The loader used
+/// to take a fixed 1 MiB prefix, so on a large image a contiguous tail of unwind
+/// records was never seeded and those functions were only reachable by luck.
+#[test]
+fn exception_directory_past_one_mib_seeds_every_record() {
+    // 12-byte x64 RUNTIME_FUNCTION records. 90,000 of them is 1,080,000 bytes of
+    // directory, past the 1,048,576 prefix the loader used to read: the cut fell
+    // after record 87381, so everything from there on was silently dropped.
+    const RECORDS: u32 = 90_000;
+    let mut bytes = pdata_image(RECORDS);
+    let first = 0x180001000u64;
+    let image = Image::parse(std::mem::take(&mut bytes)).unwrap();
+    let starts = image.function_starts();
+    assert_eq!(
+        starts.iter().filter(|&&a| a >= first).count(),
+        RECORDS as usize,
+        "every record start must be seeded, including the tail past 1 MiB"
+    );
+    assert!(starts.contains(&(first + u64::from(RECORDS - 1) * 0x10)));
 }

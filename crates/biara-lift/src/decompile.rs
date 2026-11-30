@@ -2120,7 +2120,10 @@ impl<'ctx> TransformedC<'ctx> {
             .cpu
             .iter()
             .map(|(off, bytes, name)| crate::cgen::CpuField {
-                off: MARGIN as i64 + off,
+                // Env-relative, as `CpuField` documents: `emit_cpu_state` adds
+                // `Options::margin` itself. Adding it here as well declared
+                // every named field one margin past where the stores land.
+                off: *off,
                 bytes: *bytes,
                 name: name.clone(),
             })

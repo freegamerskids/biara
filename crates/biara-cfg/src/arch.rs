@@ -149,6 +149,13 @@ impl ArchSpec {
                 })
         })
     }
+
+    /// Whether call op `op` of `block` is a helper whose `noreturn` flag means
+    /// the guest resumes at the instruction end, not that control stops.
+    pub fn resumes_after(&self, block: &Block, op: &Op) -> bool {
+        let h = block.helper(op);
+        self.resume_helpers.contains(&h.name)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -164,6 +171,13 @@ pub struct ArchSpec {
     pub registers: &'static [&'static str],
     /// Helpers that perform a system call and resume after the instruction.
     pub syscall_helpers: &'static [SyscallHelper],
+    /// Helpers whose QEMU `noreturn` flag means "leave the translation block
+    /// and come back", not "does not continue": `pause`, `hlt` and `mwait` on
+    /// x86. The guest resumes at the instruction end, so a block ending in one
+    /// still has a fallthrough. Deriving the terminator from the generic
+    /// helper flag instead drops those edges and strands every instruction
+    /// after them. Genuine exception raises (`int3`, `#UD`) are not listed.
+    pub resume_helpers: &'static [&'static str],
     /// The system call convention.
     pub syscall: CallConv,
     /// Assumed for callees that are not lifted (imports, indirect calls).
@@ -304,6 +318,10 @@ const X86_64_LINUX: ArchSpec = ArchSpec {
         name: "syscall",
         excp: None,
     }],
+    // QEMU marks these `noreturn` because the translation block ends and the
+    // main loop is re-entered, not because the guest stops. `int3` and `#UD`
+    // raise exceptions and are deliberately absent.
+    resume_helpers: &["pause", "hlt", "mwait"],
     syscall: CallConv {
         args: &["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"],
         results: &["rax"],
@@ -378,6 +396,9 @@ const AARCH64_LINUX: ArchSpec = ArchSpec {
         name: "exception_with_syndrome",
         excp: Some(2),
     }],
+    // No AArch64 helper is marked `noreturn` for yield-and-resume; `wfi` and
+    // `wfe` return normally through TCG.
+    resume_helpers: &[],
     syscall: CallConv {
         args: &["x8", "x0", "x1", "x2", "x3", "x4", "x5"],
         results: &["x0"],

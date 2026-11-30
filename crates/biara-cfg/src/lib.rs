@@ -1414,6 +1414,30 @@ mod tests {
     }
 
     #[test]
+    fn pause_keeps_its_fallthrough_and_the_instruction_after_it() {
+        with_lib(|lib| {
+            // mov eax,[rcx]; test eax,eax; je +4; pause; jmp -10; xor eax,eax; ret
+            // The `pause` block used to end with no exits, so the `jmp` at
+            // 0x1008 was never lifted and the loop's back edge dangled.
+            let bytes = [0x8b, 0x01, 0x85, 0xc0, 0x74, 0x04, 0xf3, 0x90, 0xeb, 0xf6, 0x31, 0xc0, 0xc3];
+            let cfg = recover(lib, |pc| code_at(&bytes, pc), [BASE], &Options::default()).unwrap();
+            let pause_block = &cfg.blocks[&(BASE + 6)];
+            assert_eq!(pause_block.insns, vec![BASE + 6]);
+            // The fallthrough is materialised, and the block it names exists.
+            assert_eq!(
+                pause_block.exits.iter().map(|e| e.kind).collect::<Vec<_>>(),
+                vec![ExitKind::Jump(BASE + 8)],
+            );
+            assert!(cfg.blocks.contains_key(&(BASE + 8)), "no block at pause+2");
+            // That block is the backward `jmp` to the loop head.
+            assert_eq!(
+                cfg.blocks[&(BASE + 8)].exits.iter().map(|e| e.kind).collect::<Vec<_>>(),
+                vec![ExitKind::Jump(BASE)],
+            );
+        });
+    }
+
+    #[test]
     fn vex256_encodings_of_128_bit_only_inserts_are_invalid_not_a_crash() {
         with_lib(|lib| {
             // vpinsrd xmm0, xmm0, eax, 0 with VEX.L=1 (#UD on hardware); ret.

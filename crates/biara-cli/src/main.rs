@@ -155,7 +155,10 @@ struct LiftArgs {
     /// Schema 1 migrates automatically: job artifacts remain, old graph snapshots retire.
     #[arg(long)]
     database: Option<PathBuf>,
-    /// Analysis memory budget in MiB, including recovery workers.
+    /// Analysis memory budget in MiB for the whole run, split in half: the
+    /// coordinator is capped at half, the recovery workers divide the other
+    /// half. Exceeding the coordinator half is an address-space allocation
+    /// abort, not a budget error.
     #[arg(long, default_value_t = 4096)]
     memory_mib: u64,
     /// User names, signatures and struct layouts (JSON or TOML).
@@ -646,7 +649,8 @@ struct DiffArgs {
     /// Shared analysis workers; capped to available logical CPUs minus one.
     #[arg(long)]
     jobs: Option<NonZeroUsize>,
-    /// Total analysis memory budget in MiB.
+    /// Total analysis memory budget in MiB, split in half: the coordinator is
+    /// capped at half and the workers divide the other half.
     #[arg(long, default_value_t = 4096)]
     memory_mib: u64,
     /// Persistent analysis database; default content-addressed user cache.
@@ -703,7 +707,21 @@ fn recover(
     database: Option<&Path>,
     budget: RecoveryBudget,
 ) -> Result<(Image, biara_cfg::Cfg, Arc<Mutex<Libtcg>>)> {
-    service::limit_address_space(budget.memory_bytes / 2)?;
+    // The coordinator is capped before the image is mapped, and at half the
+    // total. Report the cap that actually took effect: under a lower inherited
+    // hard limit (container, systemd) it is smaller than the requested half and
+    // nothing else would say so.
+    let coordinator_cap = service::limit_address_space(budget.memory_bytes / 2)?;
+    let workers = budget.workers.max(1);
+    let worker_share = budget.memory_bytes / 2 / workers as u64;
+    eprintln!(
+        "analysis: memory budget {} MiB: coordinator capped at {} MiB, {} {} x {} MiB",
+        budget.memory_bytes / (1024 * 1024),
+        coordinator_cap / (1024 * 1024),
+        workers,
+        if workers == 1 { "worker" } else { "workers" },
+        worker_share / (1024 * 1024),
+    );
     let image = Image::load(path).with_context(|| path.display().to_string())?;
     let (entries, discovery): (Vec<u64>, _) = if at.is_empty() {
         let discovery = biara_cfg::Discovery {

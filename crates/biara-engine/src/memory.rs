@@ -11,11 +11,17 @@ use std::{io, process::Command};
 const LIMIT_ENV: &str = "BIARA_MEMORY_LIMIT";
 
 /// Cap this process at `bytes` (only ever lowering an inherited cap).
-pub fn limit_memory(bytes: u64) -> io::Result<()> {
+///
+/// Returns the cap actually in force after the change. That is `bytes` unless
+/// an inherited hard limit is lower, in which case the inherited limit wins and
+/// the returned value is the smaller one. Callers report this number rather
+/// than the one they asked for, so a container or systemd limit is visible
+/// instead of being silently underlined by the budget they requested.
+pub fn limit_memory(bytes: u64) -> io::Result<u64> {
     #[cfg(target_os = "macos")]
     {
         macos::lower(bytes);
-        Ok(())
+        Ok(bytes)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -26,12 +32,13 @@ pub fn limit_memory(bytes: u64) -> io::Result<()> {
         if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        limit.rlim_cur = (bytes as libc::rlim_t).min(limit.rlim_max);
-        limit.rlim_max = limit.rlim_cur;
+        let effective = (bytes as libc::rlim_t).min(limit.rlim_max);
+        limit.rlim_cur = effective;
+        limit.rlim_max = effective;
         if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(effective as u64)
     }
 }
 

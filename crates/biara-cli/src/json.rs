@@ -402,6 +402,51 @@ fn cold_blocks(cfg: &Cfg) -> BTreeSet<u64> {
         .collect()
 }
 
+#[derive(Serialize)]
+struct CfgFunctionRow<'a> {
+    address: u64,
+    name: Option<&'a str>,
+    blocks: &'a BTreeSet<u64>,
+    cold_tail: Vec<u64>,
+    calls: &'a BTreeSet<u64>,
+    tail_calls: &'a BTreeSet<u64>,
+    may_return: bool,
+}
+
+#[derive(Serialize)]
+struct CfgCallTargets<'a> {
+    targets: &'a BTreeSet<u64>,
+    complete: bool,
+    skipped: bool,
+}
+
+struct CfgExits<'a>(&'a [biara_cfg::Exit]);
+impl Serialize for CfgExits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            seq.serialize_element(&exit(item.kind))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct CfgBlockRow<'a> {
+    address: u64,
+    end: u64,
+    instructions: &'a Vec<u64>,
+    exits: CfgExits<'a>,
+    cold: bool,
+    jump_targets: Option<&'a BTreeSet<u64>>,
+    jump_targets_complete: bool,
+    call_targets: Option<CfgCallTargets<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<&'a biara_cfg::LimitReason>,
+}
+
 pub(crate) fn lift(
     a: &LiftArgs,
     image: &Image,
@@ -437,24 +482,44 @@ pub(crate) fn lift(
                     "cfg",
                     CfgRows {
                         functions: Rows(|| {
-                            cfg.functions.values().map(|f|json!({"address":f.entry,"name":name_of(f.entry),"blocks":f.blocks,"cold_tail":f.blocks.iter().filter(|pc|cold.contains(pc)).collect::<Vec<_>>(),"calls":f.calls,"tail_calls":f.tail_calls,"may_return":f.returns}))
+                            cfg.functions.values().map(|f| CfgFunctionRow {
+                                address: f.entry,
+                                name: name_of(f.entry),
+                                blocks: &f.blocks,
+                                cold_tail: f
+                                    .blocks
+                                    .iter()
+                                    .copied()
+                                    .filter(|pc| cold.contains(pc))
+                                    .collect(),
+                                calls: &f.calls,
+                                tail_calls: &f.tail_calls,
+                                may_return: f.returns,
+                            })
                         }),
                         blocks: Rows(|| {
-                            // Which work limit, if any, truncated this site. A
-                            // consumer can otherwise see `jump_targets_complete:
-                            // false` without learning whether that is the table
-                            // cap, a round cap, or a genuinely unknown target.
-                            // Only the table cap is per-address; the round and
-                            // callback caps are reported in `recovery` and
-                            // summarised by `facts_admissible`.
-                            cfg.blocks.iter().map(|(&pc,b)| {
-                                let reason = cfg.recovery.limit_reasons.get(&pc);
-                                let mut row = json!({"address":pc,"end":b.end(),"instructions":b.insns,"exits":b.exits.iter().map(|e|exit(e.kind)).collect::<Vec<_>>(),"cold":cold.contains(&pc),"jump_targets":cfg.jump_tables.get(&pc),"jump_targets_complete":!cfg.incomplete_jump_tables.contains(&pc),"call_targets":cfg.indirect_calls.get(&pc).map(|t|json!({"targets":t.targets,"complete":t.complete,"skipped":t.skipped}))});
-                                if let Some(reason) = reason {
-                                    row["limited"] = json!(true);
-                                    row["limit"] = json!(reason);
+                            cfg.blocks.iter().map(|(&pc, b)| {
+                                let limit = cfg.recovery.limit_reasons.get(&pc);
+                                CfgBlockRow {
+                                    address: pc,
+                                    end: b.end(),
+                                    instructions: &b.insns,
+                                    exits: CfgExits(&b.exits),
+                                    cold: cold.contains(&pc),
+                                    jump_targets: cfg.jump_tables.get(&pc),
+                                    jump_targets_complete: !cfg
+                                        .incomplete_jump_tables
+                                        .contains(&pc),
+                                    call_targets: cfg.indirect_calls.get(&pc).map(|t| {
+                                        CfgCallTargets {
+                                            targets: &t.targets,
+                                            complete: t.complete,
+                                            skipped: t.skipped,
+                                        }
+                                    }),
+                                    limited: limit.map(|_| true),
+                                    limit,
                                 }
-                                row
                             })
                         }),
                     },

@@ -38,8 +38,15 @@ pub struct SiteResolution {
     pub targets: BTreeSet<u64>,
     /// True when every possible target was enumerated.
     pub complete: bool,
-    /// True when an enumeration limit stopped the work.
+    /// True when an enumeration limit stopped the work, so `targets` is a lower
+    /// bound. This gates `table_limit_sites` and the block-level limit
+    /// attribution, so it keeps that single meaning.
     pub limited: bool,
+    /// True when any candidate was abandoned for a limit, even if the site
+    /// still resolved exhaustively. Monotone, and separate from `limited` on
+    /// purpose: a site whose targets are complete must not be reported as a
+    /// resolution failure merely because an alternative was skipped.
+    pub skipped: bool,
 }
 
 impl Default for SiteResolution {
@@ -48,6 +55,7 @@ impl Default for SiteResolution {
             targets: BTreeSet::new(),
             complete: true,
             limited: false,
+            skipped: false,
         }
     }
 }
@@ -81,6 +89,7 @@ pub(crate) fn find(
             entry.targets.extend(res.targets);
             entry.complete &= res.complete;
             entry.limited |= res.limited;
+            entry.skipped |= res.skipped;
         }
     }
     Ok(out)
@@ -191,7 +200,7 @@ pub fn resolution_view(cfg: &Cfg, pending: &BTreeSet<u64>) -> Cfg {
 
 /// Version of [`RecoveryState`]'s serialized form; persistent stores key saved
 /// states by it, so a changed form starts afresh instead of misreading one.
-pub const RECOVERY_STATE_VERSION: u32 = 2;
+pub const RECOVERY_STATE_VERSION: u32 = 3;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryState {
@@ -238,6 +247,13 @@ pub struct ResolveOptions {
     pub max_table_entries: u64,
     /// Upper bound on recover/resolve rounds.
     pub max_rounds: usize,
+    /// Upper bound on how far a callback chain is followed through argument
+    /// substitution. Reaching it marks the site limited.
+    pub callback_depth_limit: usize,
+    /// Upper bound on distinct callback states visited, which also caps the
+    /// summary rounds and the per-argument constants budget. Reaching it marks
+    /// the site limited.
+    pub callback_state_limit: usize,
 }
 
 impl Default for ResolveOptions {
@@ -246,6 +262,8 @@ impl Default for ResolveOptions {
             cfg: Options::default(),
             max_table_entries: 4096,
             max_rounds: 16,
+            callback_depth_limit: 16,
+            callback_state_limit: 4096,
         }
     }
 }
@@ -292,8 +310,8 @@ pub fn recover_resolving<'c>(
         )?;
         cfg.recovery.resolution_rounds = round;
         cfg.recovery.table_entry_limit = opts.max_table_entries;
-        cfg.recovery.callback_depth_limit = 16;
-        cfg.recovery.callback_state_limit = 4096;
+        cfg.recovery.callback_depth_limit = opts.callback_depth_limit;
+        cfg.recovery.callback_state_limit = opts.callback_state_limit;
         let indirect_sites: BTreeSet<_> = cfg
             .blocks
             .iter()
@@ -402,7 +420,7 @@ pub fn recover_resolving<'c>(
                 }
             })
             .collect();
-        let callbacks = callback_targets(&mut sites, roots, read)?;
+        let callbacks = callback_targets(&mut sites, roots, read, &opts)?;
         drop(sites);
         cfg.recovery.callback_limit_reached |= callbacks.limited;
         for &entry in &pending {
@@ -482,6 +500,7 @@ pub fn recover_resolving<'c>(
                     changed |= known.targets.insert(t);
                 }
                 known.complete = resolution.complete;
+                known.skipped |= resolution.skipped;
             } else {
                 attempted_jumps.insert(site);
                 if !resolution.complete {
@@ -632,20 +651,23 @@ fn callback_targets(
     sites: &mut CallSites<'_>,
     mut roots: Vec<(u64, u64, Arg, usize)>,
     read: Reader<'_>,
+    opts: &ResolveOptions,
 ) -> Result<CallbackTargets, Error> {
+    let depth_limit = opts.callback_depth_limit;
+    let state_limit = opts.callback_state_limit;
     let mut out = CallbackTargets {
-        limited: roots.len() > 4096,
+        limited: roots.len() > state_limit,
         ..Default::default()
     };
-    roots.truncate(4096);
+    roots.truncate(state_limit);
     let mut work: VecDeque<_> = roots.into();
     let mut seen = HashSet::new();
     while let Some((site, at, arg, depth)) = work.pop_front() {
-        if depth >= 16 {
+        if depth >= depth_limit {
             out.limited = true;
             continue;
         }
-        if seen.len() == 4096 {
+        if seen.len() == state_limit {
             out.limited = true;
             break;
         }
@@ -659,7 +681,7 @@ fn callback_targets(
             if needed.is_empty() {
                 break;
             }
-            if summary_rounds == 16 {
+            if summary_rounds == state_limit {
                 out.limited = true;
                 break;
             }
@@ -676,7 +698,7 @@ fn callback_targets(
         } else {
             &mut out.local
         };
-        let mut budget = 4096;
+        let mut budget = state_limit;
         if !constants(&arg, read, targets.entry(site).or_default(), &mut budget) {
             out.limited = true;
         }
@@ -706,7 +728,7 @@ fn callback_targets(
             if needed.is_empty() {
                 break;
             }
-            if summary_rounds == 16 {
+            if summary_rounds == state_limit {
                 out.limited = true;
                 break;
             }
@@ -722,7 +744,7 @@ fn callback_targets(
             .iter()
             .filter(|c| matches!(c.callee, Callee::Function(f) if f == at))
         {
-            if seen.len() + work.len() >= 4096 {
+            if seen.len() + work.len() >= state_limit {
                 out.limited = true;
                 break;
             }

@@ -378,6 +378,7 @@ fn regressions(arch: &str) {
         biara_cfg::IndirectTargets {
             targets: BTreeSet::from([entry]),
             complete: false,
+            skipped: false,
         },
     );
     let incomplete_call = Program::new(&partial, &image3);

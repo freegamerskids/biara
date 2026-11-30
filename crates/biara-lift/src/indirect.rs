@@ -32,8 +32,18 @@ pub struct SiteResolution {
     pub targets: BTreeSet<u64>,
     /// True when every possible target was enumerated.
     pub complete: bool,
-    /// True when an enumeration limit stopped the work.
+    /// True when an enumeration limit stopped the work. Gated on: this feeds
+    /// `table_limit_sites` and the block-level limit attribution, so it must
+    /// keep meaning "this site's enumeration did not finish". A site that
+    /// skipped one oversized candidate and then proved another exhaustive keeps
+    /// `limited = false`, because its emitted targets really are exhaustive.
     pub limited: bool,
+    /// True when any candidate was abandoned for a limit, whether or not the
+    /// site still resolved exhaustively. A monotone diagnostic: unlike
+    /// `limited` it is never cleared, so a consumer can tell that some
+    /// enumeration was cut short without that implying the targets are a lower
+    /// bound. Two carriers, because one bit cannot mean both.
+    pub skipped: bool,
 }
 
 /// Read `len` bytes of guest memory at `addr`.
@@ -55,6 +65,7 @@ pub fn indirect_targets(f: &Function, read: ReadFn<'_>, max_entries: u64) -> BTr
         entry.targets.extend(std::mem::take(&mut res.targets));
         entry.complete = res.complete;
         entry.limited |= res.limited;
+        entry.skipped |= res.skipped;
     }
     // Keep sites whose marker had no constant site id out of the result.
     out
@@ -104,6 +115,7 @@ fn resolve_site(
         targets: BTreeSet::new(),
         complete: true,
         limited: false,
+        skipped: false,
     };
     let ev = Evaluator {
         f,
@@ -180,6 +192,7 @@ fn resolve_site(
             let count = span.div_ceil(step);
             if count > max_entries as u128 {
                 res.limited = true;
+                res.skipped = true;
                 continue;
             }
             (n, r, count as u64)
@@ -188,6 +201,7 @@ fn resolve_site(
             // be missed, so the site never claims to be exhaustive.
             let window = max_entries.min(64) as u128;
             res.limited = true;
+            res.skipped = true;
             res.complete = false;
             (n, ConstantRange::new(0, window.saturating_sub(1), width), window as u64)
         } else {
@@ -224,13 +238,17 @@ fn resolve_site(
         if k == range.hi || seen > max_entries {
             if k != range.hi {
                 res.limited = true;
+                res.skipped = true;
                 res.complete = false;
             }
             break;
         }
         k = k.wrapping_add(step) & biara_ir::analysis::mask(range.width);
     }
-    // An oversized alternative did not limit an exhaustive enumeration.
+    // An oversized alternative did not limit an exhaustive enumeration, so
+    // `limited` is cleared to keep the completeness claim honest. The skip still
+    // happened, so `skipped` is deliberately not cleared: it is the monotone
+    // diagnostic, while `limited` is the resolution-blocking reason.
     if res.complete {
         res.limited = false;
     }

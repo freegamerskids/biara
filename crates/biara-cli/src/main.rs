@@ -114,6 +114,22 @@ struct LiftArgs {
     /// executable code, at least 1,000,000.
     #[arg(long)]
     max_blocks: Option<usize>,
+    /// Upper bound on recover/resolve rounds (default 16). Reaching it marks
+    /// the affected sites limited; it never yields a wrong target.
+    #[arg(long)]
+    resolution_rounds: Option<usize>,
+    /// Largest jump table enumerated, in entries (default 4096). A table above
+    /// this is skipped and its site marked limited rather than truncated.
+    #[arg(long)]
+    table_entry_limit: Option<u64>,
+    /// Upper bound on callback-chain depth through argument substitution
+    /// (default 16).
+    #[arg(long)]
+    callback_depth: Option<usize>,
+    /// Upper bound on distinct callback states visited (default 4096). Also
+    /// caps summary rounds and the per-argument constants budget.
+    #[arg(long)]
+    callback_state: Option<usize>,
     #[arg(long, value_enum, default_value_t = Emit::Llvm)]
     emit: Emit,
     /// LLVM optimisation level (default<O{N}> pipeline); 0 skips it.
@@ -260,6 +276,10 @@ fn lift(a: LiftArgs) -> Result<()> {
             max_blocks: a.max_blocks,
             workers: decomp_options.workers(),
             memory_bytes,
+            resolution_rounds: a.resolution_rounds,
+            table_entry_limit: a.table_entry_limit,
+            callback_depth: a.callback_depth,
+            callback_state: a.callback_state,
         },
     )?;
     let machine = biara_lift::analysis_machine()?;
@@ -643,6 +663,18 @@ struct DiffArgs {
     /// 4 bytes of its executable code, at least 1,000,000.
     #[arg(long)]
     max_blocks: Option<usize>,
+    /// Upper bound on recover/resolve rounds (default 16) for both binaries.
+    #[arg(long)]
+    resolution_rounds: Option<usize>,
+    /// Largest jump table enumerated, in entries (default 4096).
+    #[arg(long)]
+    table_entry_limit: Option<u64>,
+    /// Upper bound on callback-chain depth (default 16).
+    #[arg(long)]
+    callback_depth: Option<usize>,
+    /// Upper bound on distinct callback states visited (default 4096).
+    #[arg(long)]
+    callback_state: Option<usize>,
     /// QEMU CPU model.
     #[arg(long)]
     cpu: Option<String>,
@@ -698,6 +730,13 @@ struct RecoveryBudget {
     max_blocks: Option<usize>,
     workers: usize,
     memory_bytes: u64,
+    /// `None`: the `ResolveOptions` default. Each is a work limit, not a
+    /// correctness switch: reaching one marks the affected site limited rather
+    /// than producing a wrong target.
+    resolution_rounds: Option<usize>,
+    table_entry_limit: Option<u64>,
+    callback_depth: Option<usize>,
+    callback_state: Option<usize>,
 }
 fn recover(
     path: &Path,
@@ -752,7 +791,10 @@ fn recover(
             function_starts: image.function_starts(),
             ..Default::default()
         },
-        ..Default::default()
+        max_rounds: budget.resolution_rounds.unwrap_or(16),
+        max_table_entries: budget.table_entry_limit.unwrap_or(4096),
+        callback_depth_limit: budget.callback_depth.unwrap_or(16),
+        callback_state_limit: budget.callback_state.unwrap_or(4096),
     };
     let mut session = biara_engine::Session::open(
         biara_engine::Options {
@@ -806,6 +848,10 @@ fn diff(a: DiffArgs) -> Result<()> {
             max_blocks: a.max_blocks,
             workers,
             memory_bytes,
+            resolution_rounds: a.resolution_rounds,
+            table_entry_limit: a.table_entry_limit,
+            callback_depth: a.callback_depth,
+            callback_state: a.callback_state,
         },
     )?;
     let (new_image, new_cfg, _) = recover(
@@ -818,6 +864,10 @@ fn diff(a: DiffArgs) -> Result<()> {
             max_blocks: a.max_blocks,
             workers,
             memory_bytes,
+            resolution_rounds: a.resolution_rounds,
+            table_entry_limit: a.table_entry_limit,
+            callback_depth: a.callback_depth,
+            callback_state: a.callback_state,
         },
     )?;
     let old = biara_diff::Program::new(&old_cfg, &old_image);

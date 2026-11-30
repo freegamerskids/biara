@@ -35,6 +35,18 @@ pub(crate) struct QualityArgs {
     /// per 4 bytes of its executable code, at least 1,000,000.
     #[arg(long)]
     max_blocks: Option<usize>,
+    /// Upper bound on recover/resolve rounds (default 16) for both executables.
+    #[arg(long)]
+    resolution_rounds: Option<usize>,
+    /// Largest jump table enumerated, in entries (default 4096).
+    #[arg(long)]
+    table_entry_limit: Option<u64>,
+    /// Upper bound on callback-chain depth (default 16).
+    #[arg(long)]
+    callback_depth: Option<usize>,
+    /// Upper bound on distinct callback states visited (default 4096).
+    #[arg(long)]
+    callback_state: Option<usize>,
     /// QEMU CPU model.
     #[arg(long)]
     cpu: Option<String>,
@@ -410,6 +422,10 @@ pub(crate) fn run(args: QualityArgs) -> Result<()> {
             max_blocks: args.max_blocks,
             workers,
             memory_bytes: 4 * 1024 * 1024 * 1024,
+            resolution_rounds: args.resolution_rounds,
+            table_entry_limit: args.table_entry_limit,
+            callback_depth: args.callback_depth,
+            callback_state: args.callback_state,
         },
     )?;
     drop(reference_lib);
@@ -435,6 +451,10 @@ pub(crate) fn run(args: QualityArgs) -> Result<()> {
             max_blocks: args.max_blocks,
             workers,
             memory_bytes: 4 * 1024 * 1024 * 1024,
+            resolution_rounds: args.resolution_rounds,
+            table_entry_limit: args.table_entry_limit,
+            callback_depth: args.callback_depth,
+            callback_state: args.callback_state,
         },
     )?;
     drop(candidate_lib);

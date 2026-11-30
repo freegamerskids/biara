@@ -159,6 +159,11 @@ impl Session {
             resolve.cfg.max_blocks,
             resolve.max_rounds,
             resolve.max_table_entries,
+            // The callback limits change what a stored analysis resolved to, so
+            // they belong in the variant key. Without them a database finished
+            // under one pair is restored and returned for a run with another.
+            resolve.callback_depth_limit,
+            resolve.callback_state_limit,
             &resolve.cfg.jump_tables,
             &resolve.cfg.incomplete_jump_tables,
             &resolve.cfg.indirect_calls,

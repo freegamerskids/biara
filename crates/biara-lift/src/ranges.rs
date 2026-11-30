@@ -234,14 +234,50 @@ impl<'f> EdgeRanges<'f> {
         if let Some(Inst::Zext { from, value, .. }) = self.f.inst(value) {
             let source_width = from.int_bits()?;
             let source = self.expression_range(*value, block, depth - 1, budget)?;
-            if source.full || source.lo > source.hi {
-                return Some(ConstantRange::new(
-                    0,
-                    biara_ir::analysis::mask(source_width),
-                    width,
-                ));
+            // The source is already `source_width` bits wide, so widening cannot
+            // move the endpoints; only clamp them to the source type.
+            return Some(trunc_range(
+                source,
+                biara_ir::analysis::mask(source_width),
+                width,
+            ));
+        }
+        // `Trunc`, `Sext` and `Cast` reached `return None` below, which took the
+        // whole expression with them. `x86_64` at `-O0` truncates to 32 bits
+        // around every arithmetic step, so a length argument is `and(zext(trunc
+        // (...)), 0xffffffff)` and no guard could ever reach the value inside
+        // it. Narrowing is just a wrapped interval; a sign extension only stays
+        // a single interval while the source sign is unknown.
+        if let Some(Inst::Trunc { to, value, .. }) = self.f.inst(value) {
+            let source = self.expression_range(*value, block, depth - 1, budget)?;
+            let mask = biara_ir::analysis::mask(to.int_bits()?);
+            return Some(trunc_range(source, mask, width));
+        }
+        if let Some(Inst::Sext { from, value, .. }) = self.f.inst(value) {
+            let source = self.expression_range(*value, block, depth - 1, budget)?;
+            let source_bits = from.int_bits().filter(|b| *b > 0 && *b <= 128)?;
+            let out_mask = biara_ir::analysis::mask(width);
+            let sign = 1u128 << (source_bits - 1);
+            if source.full || (source.lo < sign && source.hi >= sign) {
+                // Spans the sign bit, so the widened value is not one interval.
+                return Some(ConstantRange::new(0, out_mask, width));
             }
-            return Some(ConstantRange::new(source.lo, source.hi, width));
+            let high = !biara_ir::analysis::mask(source_bits);
+            let lo = (source.lo | high) & out_mask;
+            let hi = (source.hi | high) & out_mask;
+            return Some(if lo <= hi {
+                ConstantRange::new(lo, hi, width)
+            } else {
+                ConstantRange::new(0, out_mask, width)
+            });
+        }
+        // A `Cast` between equal-width integers is a relabelling, so the same
+        // interval carries over. Anything wider or narrower is handled by the
+        // `Trunc`/`Sext`/`Zext` arms above.
+        if let Some(Inst::Cast { to, value, .. }) = self.f.inst(value) {
+            let source = self.expression_range(*value, block, depth - 1, budget)?;
+            let mask = biara_ir::analysis::mask(to.int_bits()?);
+            return Some(trunc_range(source, mask, width));
         }
         let Some(Inst::Bin { op, lhs, rhs, .. }) = self.f.inst(value) else {
             return None;
@@ -274,10 +310,12 @@ impl<'f> EdgeRanges<'f> {
             // this arm the whole chain above it evaluates to nothing, because
             // an unhandled op returns `None` and `refine` then reports a full
             // range, so no `Arg::Range` is ever produced for a masked length.
-            BinOp::Shl => shl_bounded(&lhs, &rhs, width)
-                .unwrap_or_else(|| ConstantRange::full(width)),
-            BinOp::Lshr => shr_bounded(&lhs, &rhs, width)
-                .unwrap_or_else(|| ConstantRange::full(width)),
+            BinOp::Shl => {
+                shl_bounded(&lhs, &rhs, width).unwrap_or_else(|| ConstantRange::full(width))
+            }
+            BinOp::Lshr => {
+                shr_bounded(&lhs, &rhs, width).unwrap_or_else(|| ConstantRange::full(width))
+            }
             BinOp::Or => exact_bitwise(&lhs, &rhs, |a, b| a | b)
                 .unwrap_or_else(|| ConstantRange::full(width)),
             BinOp::Xor => exact_bitwise(&lhs, &rhs, |a, b| a ^ b)
@@ -624,6 +662,26 @@ fn shr_bounded(lhs: &ConstantRange, rhs: &ConstantRange, width: u32) -> Option<C
     Some(ConstantRange::new(lhs.lo >> amt, lhs.hi >> amt, width))
 }
 
+/// The interval a value in `range` occupies after narrowing to `mask` bits.
+///
+/// Masking the endpoints is only valid while both land in the same block of
+/// `2^bits`: `[250, 300]` narrowed to 4 bits is not `[10, 12]`, it reaches every
+/// residue, so anything crossing a boundary or spanning a full block has to be
+/// reported as the whole narrowed type rather than a wrong interval.
+fn trunc_range(range: ConstantRange, mask: u128, width: u32) -> ConstantRange {
+    if range.full || range.lo > range.hi {
+        return ConstantRange::new(0, mask, width);
+    }
+    let bits = mask.count_ones();
+    if range.hi - range.lo >= mask {
+        return ConstantRange::new(0, mask, width);
+    }
+    if bits < 128 && (range.lo >> bits) == (range.hi >> bits) {
+        return ConstantRange::new(range.lo & mask, range.hi & mask, width);
+    }
+    ConstantRange::new(0, mask, width)
+}
+
 fn exact_bitwise(
     lhs: &ConstantRange,
     rhs: &ConstantRange,
@@ -765,6 +823,30 @@ mod tests {
         assert!(shl_bounded(&ConstantRange::new(0, 1 << 63, 64), &c(1, 64), 64).is_none());
         // An unbounded operand gets nothing from a shift either.
         assert!(shl_bounded(&ConstantRange::full(64), &c(1, 64), 64).is_none());
+    }
+
+    #[test]
+    fn narrowing_does_not_mask_endpoints_across_a_boundary() {
+        // The whole reason `Trunc` had to be handled: `-O0` x86_64 truncates to
+        // 32 bits around every arithmetic step, so no guard could reach the
+        // value inside. But masking the endpoints outright is unsound once they
+        // fall in different blocks: [250, 300] at 4 bits reaches every residue.
+        let m4 = biara_ir::analysis::mask(4);
+        assert_eq!(
+            trunc_range(ConstantRange::new(250, 300, 64), m4, 64),
+            ConstantRange::new(0, m4, 64)
+        );
+        // Within one block the endpoints are exact.
+        let m32 = biara_ir::analysis::mask(32);
+        assert_eq!(
+            trunc_range(ConstantRange::new(0, 47, 64), m32, 64),
+            ConstantRange::new(0, 47, 64)
+        );
+        // A full input narrows to the whole narrowed type, not to nothing.
+        assert_eq!(
+            trunc_range(ConstantRange::full(64), m32, 64),
+            ConstantRange::new(0, m32, 64)
+        );
     }
 
     #[test]

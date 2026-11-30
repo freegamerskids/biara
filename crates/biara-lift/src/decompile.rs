@@ -2123,7 +2123,7 @@ impl<'ctx> TransformedC<'ctx> {
                 // Env-relative, as `CpuField` documents: `emit_cpu_state` adds
                 // `Options::margin` itself. Adding it here as well declared
                 // every named field one margin past where the stores land.
-                off,
+                off: *off,
                 bytes: *bytes,
                 name: name.clone(),
             })

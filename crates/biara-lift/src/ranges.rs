@@ -27,6 +27,10 @@ use biara_ir::{
 const DEPTH: u32 = 24;
 /// Instructions and edges touched per top-level query.
 const VISITS: u32 = 256;
+
+thread_local! {
+    pub static DBG: std::sync::atomic::AtomicUsize = const { std::sync::atomic::AtomicUsize::new(0) };
+}
 /// Distinct phi arms given exact ranges before the rest hull to unknown.
 const JOIN_PATHS: usize = 8;
 

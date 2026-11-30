@@ -154,7 +154,7 @@ impl ArchSpec {
     /// the guest resumes at the instruction end, not that control stops.
     pub fn resumes_after(&self, block: &Block, op: &Op) -> bool {
         let h = block.helper(op);
-        self.resume_helpers.contains(&h.name)
+        self.resume_helpers.contains(&h.name.as_str())
     }
 }
 

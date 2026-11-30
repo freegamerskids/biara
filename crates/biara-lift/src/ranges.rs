@@ -234,7 +234,6 @@ impl<'f> EdgeRanges<'f> {
         DBG.with(|c| {
             if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
                 eprintln!("DBG2 refine value={value:?} block={block:?} direct_full={} refined_full={}", direct.full, refined.full);
-                self.dbg_walk(value, 0);
             }
         });
         // Only a narrowing inside the baseline is a fact.
@@ -317,6 +316,17 @@ impl<'f> EdgeRanges<'f> {
         if let Some(Inst::Cast { to, value, .. }) = self.f.inst(value) {
             let source = self.expression_range(*value, block, depth - 1, budget)?;
             let mask = biara_ir::analysis::mask(to.int_bits()?);
+            return Some(trunc_range(source, mask, width));
+        }
+        // A spilled register is reloaded from its slot, so the chain that
+        // carries the guard ends at a `Load` rather than at the incoming
+        // register. `store_into` already walks back to the store that defined
+        // the slot, which is the value the guard was established on; without
+        // this arm every reloaded length expression stayed a full range.
+        if let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(value) {
+            let stored = self.store_into(*ptr, value)?;
+            let source = self.expression_range(stored, block, depth - 1, budget)?;
+            let mask = biara_ir::analysis::mask(ty.int_bits()?);
             return Some(trunc_range(source, mask, width));
         }
         let Some(Inst::Bin { op, lhs, rhs, .. }) = self.f.inst(value) else {

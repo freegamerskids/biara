@@ -181,8 +181,9 @@ program from the entry point, symbols, exports and unwind tables.
 | `types` | Inferred struct layouts and typed signatures |
 | `audit` | Non-constant format strings and writes past declared objects |
 
-Useful flags: `--database` (resume file), `--jobs`, `--memory-mib` (analysis budget, default
-4096), `--annotations` (your names, local names, signatures, struct layouts and comments, JSON or
+Useful flags: `--database` (resume file), `--jobs`, `--memory-mib` (analysis budget for the whole
+run, default 4096 MiB, split in half: the coordinator is capped at half and the recovery workers
+divide the other half), `--annotations` (your names, local names, signatures, struct layouts and comments, JSON or
 TOML; the workbench and `biara mcp` save this format), and
 `--format json|jsonl` for a versioned schema with numeric addresses.
 
@@ -312,7 +313,12 @@ Cold run, release build, 6-core desktop CPU, default settings:
 | glibc (`libc.so.6`) | 2.5 MB | open in the UI, 319k instructions | about 15 s cold, about 4 s on reopen |
 
 Very large binaries (tens of MB) can take a long time and a lot of memory. `--memory-mib` caps
-the analysis and the store lets an interrupted run resume.
+the analysis and the store lets an interrupted run resume. The value is the total for the run: the
+coordinator is capped at half and the recovery workers divide the other half. Exceeding the
+coordinator share is an address-space allocation abort, not a budget error, so on a large image
+raise `--memory-mib` rather than expecting a clean failure. Startup prints the split it applied,
+including the effective coordinator cap, which is lower when a container or systemd hard limit is
+smaller than the requested half.
 
 Decompiling one function costs about its size: a 69,000-block obfuscated function (35 MB of C)
 takes under a minute, most of it in the optimisation passes.

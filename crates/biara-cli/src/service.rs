@@ -214,15 +214,20 @@ fn digest(path: &Path) -> Result<String> {
 /// RLIMIT_AS counts mapped pages, not RSS. Production deployments MUST also
 /// confine the job in a cgroup; this rlimit never caps page-cache or kills
 /// survivors outside the calling process tree.
-pub(crate) fn limit_address_space(bytes: u64) -> Result<()> {
+///
+/// Returns the cap actually in force, which is smaller than `bytes` when a
+/// lower hard limit was inherited (a container, systemd, or a capped parent).
+/// Callers report this number so the real ceiling is visible.
+pub(crate) fn limit_address_space(bytes: u64) -> Result<u64> {
     if bytes < biara_proto::MIN_WORKER_BYTES {
         bail!("coordinator address-space budget must be at least 1 GiB");
     }
     #[cfg(unix)]
-    biara_engine::limit_memory(bytes)?;
+    {
+        Ok(biara_engine::limit_memory(bytes)?)
+    }
     #[cfg(not(unix))]
     bail!("memory budgets require Unix resource limits");
-    Ok(())
 }
 /// Linux RSS watchdog over every process in the job's process group — not just the largest worker. Best-effort sampling (100 ms poll, races with fork/exit); the hard enforcement boundary is the deployment's cgroup memory.max, not this monitor. Never claim cgroup confinement here.
 #[cfg(target_os = "linux")]
@@ -321,6 +326,8 @@ pub(crate) fn worker(args: WorkerArgs) -> Result<()> {
 fn run_worker(args: WorkerArgs, mut job: JobSpec, progress: &mut Progress) -> Result<()> {
     // The uploader/progress parser is part of the job too. Bound its address
     // space and include it in the RSS watchdog, not just analysis descendants.
+    // A worker reports its own split from its job limits; the cap it settles on
+    // is logged by the pool supervisor, so the return value is unused here.
     limit_address_space(job.limits.memory_bytes / 2)?;
     job.limits.workers = super::parallelism::resolve(
         NonZeroUsize::new(job.limits.workers),

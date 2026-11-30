@@ -12,6 +12,23 @@ use std::{
     process::Command,
 };
 
+fn llvm_tool(name: &str) -> PathBuf {
+    let sibling = Path::new(env!("BIARA_CLANG")).with_file_name(name);
+    if sibling.exists() {
+        return sibling;
+    }
+    let local = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.deps/llvm-23.1.2/bin")
+        .join(name);
+    if local.exists() {
+        return local;
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join(name))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("{name} not found next to BIARA_CLANG, in .deps, or on PATH"))
+}
+
 fn linker(dir: &Path) -> PathBuf {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let out = Command::new(rustc)
@@ -306,7 +323,7 @@ fn debug_names_cover_entry_registers_and_compressed_parity() {
     assert_eq!(names[0].register, 5); // DWARF x86-64 RDI, not the guest address.
     // Compressed sections preserve names, types, and stack objects exactly.
     let compressed = path.with_extension("names-compressed");
-    let output = Command::new(Path::new(env!("BIARA_CLANG")).with_file_name("llvm-objcopy"))
+    let output = Command::new(llvm_tool("llvm-objcopy"))
         .arg("--compress-debug-sections=zlib")
         .arg(&path)
         .arg(&compressed)
@@ -373,7 +390,7 @@ fn compressed_debug_sections_preserve_bounds() {
     let path = build("x86_64", 3, true, true);
     let original = Image::load(&path).unwrap();
     let compressed = path.with_extension("compressed");
-    let output = Command::new(Path::new(env!("BIARA_CLANG")).with_file_name("llvm-objcopy"))
+    let output = Command::new(llvm_tool("llvm-objcopy"))
         .arg("--compress-debug-sections=zlib")
         .arg(&path)
         .arg(&compressed)

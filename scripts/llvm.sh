@@ -124,8 +124,7 @@ materialize() {
     # clang is not in that list: below it becomes a wrapper (or a link to the
     # system compiler), and linking it here first would make the wrapper write
     # through the link into the user's toolchain.
-    for t in llvm-config llvm-link llvm-strip llvm-objcopy llvm-objdump llvm-ar llvm-nm \
-        ld.lld ld64.lld lld opt llc; do
+    for t in llvm-config llvm-link llvm-as llvm-dis llvm-strip llvm-objcopy llvm-objdump         llvm-ar llvm-nm ld.lld ld64.lld lld opt llc; do
         [[ -e $src/bin/$t ]] && ln -s "$src/bin/$t" "$LLVM_PREFIX/bin/$t"
     done
     # An install without its own lld links ELF/PE through the linker Rust

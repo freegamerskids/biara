@@ -490,7 +490,18 @@ pub(crate) fn run(
         .iter()
         .map(|&e| (e, function_facts(&image, &cfg, &abis, e)))
         .collect();
-    let metadata = json!({"schema_version":1,"kind":"decomp","image":{"path":a.binary,"arch":image.arch,"os":image.os,"entry":image.entry},"selection":selection,"completeness":{"recovery":cfg.recovery,"issues":cfg.issues().collect::<Vec<_>>()},"debug":image.debug_status,"assumptions":["analysis presentation is not standalone executable C","unknown types and source mappings remain unknown","source contributors are surviving metadata, not exhaustive instruction coverage","known callers and indirect candidates need not be exhaustive","readability metrics do not establish semantic correctness","token counts are lexical estimates, not a model tokenizer"]});
+    // The same predicate `json::Completeness` uses, so a decomp report and a cfg
+    // report of one binary never disagree about whether the facts are usable.
+    let facts_admissible = !cfg.issues().any(|i| {
+        matches!(
+            i,
+            biara_cfg::CfgIssue::ResolutionLimit { .. }
+                | biara_cfg::CfgIssue::TableLimit { .. }
+                | biara_cfg::CfgIssue::CallbackLimit { .. }
+                | biara_cfg::CfgIssue::BlockLimit { .. }
+        )
+    });
+    let metadata = json!({"schema_version":1,"kind":"decomp","image":{"path":a.binary,"arch":image.arch,"os":image.os,"entry":image.entry},"selection":selection,"completeness":{"facts_admissible":facts_admissible,"recovery":cfg.recovery,"issues":cfg.issues().collect::<Vec<_>>()},"debug":image.debug_status,"assumptions":["analysis presentation is not standalone executable C","unknown types and source mappings remain unknown","source contributors are surviving metadata, not exhaustive instruction coverage","known callers and indirect candidates need not be exhaustive","readability metrics do not establish semantic correctness","token counts are lexical estimates, not a model tokenizer"]});
     let selected: BTreeSet<_> = selection.functions.iter().copied().collect();
     let mut prepared = {
         let guard = lib.lock();

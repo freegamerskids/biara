@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use biara_cfg::{Cfg, ExitKind};
+use biara_cfg::{Cfg, CfgIssue, ExitKind};
 use biara_lift::{
     Arg, CallSite, CallSites, Callee, SizeRange,
     audit::{
@@ -61,12 +61,30 @@ impl Serialize for Completeness<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Status<R: Serialize, I: Serialize> {
+            /// False when a work limit cut the analysis short, so the target
+            /// sets are a lower bound rather than what the code does. Set from
+            /// the limit issues alone: an unresolved indirect target with no
+            /// limit reached is a fact about the binary, not an incomplete
+            /// analysis, and is reported in `issues` instead.
+            facts_admissible: bool,
             recovery: R,
             issues: I,
         }
+        // `issues()` is an iterator; collect once so both fields see it.
+        let issues: Vec<_> = self.0.issues().collect();
+        let limited = issues.iter().any(|i| {
+            matches!(
+                i,
+                CfgIssue::ResolutionLimit { .. }
+                    | CfgIssue::TableLimit { .. }
+                    | CfgIssue::CallbackLimit { .. }
+                    | CfgIssue::BlockLimit { .. }
+            )
+        });
         Status {
+            facts_admissible: !limited,
             recovery: &self.0.recovery,
-            issues: Rows(|| self.0.issues()),
+            issues,
         }
         .serialize(serializer)
     }
@@ -384,7 +402,14 @@ pub(crate) fn lift(
                             cfg.functions.values().map(|f|json!({"address":f.entry,"name":name_of(f.entry),"blocks":f.blocks,"calls":f.calls,"tail_calls":f.tail_calls,"may_return":f.returns}))
                         }),
                         blocks: Rows(|| {
-                            cfg.blocks.iter().map(|(&pc,b)|json!({"address":pc,"end":b.end(),"instructions":b.insns,"exits":b.exits.iter().map(|e|exit(e.kind)).collect::<Vec<_>>(),"jump_targets":cfg.jump_tables.get(&pc),"jump_targets_complete":!cfg.incomplete_jump_tables.contains(&pc),"call_targets":cfg.indirect_calls.get(&pc).map(|t|json!({"targets":t.targets,"complete":t.complete}))}))
+                            // Which work limit, if any, truncated this site. A
+                            // consumer can otherwise see `jump_targets_complete:
+                            // false` without learning whether that is the table
+                            // cap, a round cap, or a genuinely unknown target.
+                            // Only the table cap is per-address; the round and
+                            // callback caps are reported in `recovery` and
+                            // summarised by `facts_admissible`.
+                            cfg.blocks.iter().map(|(&pc,b)|json!({"address":pc,"end":b.end(),"instructions":b.insns,"exits":b.exits.iter().map(|e|exit(e.kind)).collect::<Vec<_>>(),"jump_targets":cfg.jump_tables.get(&pc),"jump_targets_complete":!cfg.incomplete_jump_tables.contains(&pc),"limit":cfg.recovery.table_limit_sites.contains(&pc).then_some("table_entries"),"call_targets":cfg.indirect_calls.get(&pc).map(|t|json!({"targets":t.targets,"complete":t.complete,"skipped":t.skipped}))}))
                         }),
                     },
                 ),

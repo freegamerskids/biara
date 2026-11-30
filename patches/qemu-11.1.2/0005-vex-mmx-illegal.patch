@@ -1,0 +1,25 @@
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -2606,6 +2606,22 @@
+ static bool validate_vex(DisasContext *s, X86DecodedInsn *decode)
+ {
+     X86OpEntry *e = &decode->e;
++    /*
++     * A VEX prefix cannot name MMX registers, so no MMX form is encodable
++     * under VEX. Entries that carry both `mmx` and a vex class (PINSRW,
++     * PSRLW_i and the other shift immediates, MOVDQ, PSHUFW, MOVD_from) are
++     * still reachable with VEX.pp=00, because pp=00 sets no mandatory prefix
++     * and the decoder then selects the legacy MMX entry. Those bytes are #UD
++     * on hardware, but here they decoded as a 64-bit MMX operation and were
++     * lifted as a silent wrong answer, or tripped an assertion in gen_pinsr.
++     * vector_len() and gen_helper_enter_mmx both test the same conflated
++     * condition, so the encoding is rejected once here instead.
++     */
++    if ((s->prefix & PREFIX_VEX) &&
++        e->special == X86_SPECIAL_MMX &&
++        !(s->prefix & PREFIX_DATA)) {
++        goto illegal;
++    }
+ 
+     switch (e->vex_special) {
+     case X86_VEX_None:

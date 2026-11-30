@@ -108,7 +108,16 @@ pub struct Function {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndirectTargets {
     pub targets: BTreeSet<u64>,
+    /// True when every target for this site was enumerated, so `targets` is the
+    /// full set.
     pub complete: bool,
+    /// True when some candidate enumeration for this site hit a limit, even if
+    /// the site resolved exhaustively. Worth surfacing separately from
+    /// `complete`: a consumer seeing `complete: true, skipped: true` knows the
+    /// answer is exhaustive but that a search was cut short, which is different
+    /// from both a clean resolution and a truncated one.
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 /// Recovery budgets and whether they prevented complete analysis. Resolver
@@ -1341,6 +1350,7 @@ mod tests {
                 IndirectTargets {
                     targets: targets.clone(),
                     complete: false,
+                    skipped: false,
                 },
             );
             let cfg = recover(lib, |pc| code_at(&bytes, pc), [BASE], &opts).unwrap();
@@ -1376,6 +1386,7 @@ mod tests {
                     IndirectTargets {
                         targets: BTreeSet::from([BASE + 0x100, BASE + 0x200]),
                         complete: true,
+                        skipped: false,
                     },
                 )]),
                 ..Default::default()
@@ -1410,6 +1421,49 @@ mod tests {
             assert!(cfg.functions[&BASE].returns);
             assert_eq!(cfg.functions[&b].blocks, BTreeSet::from([b, b + 5]));
             assert!(cfg.functions[&b].returns);
+        });
+    }
+
+    #[test]
+    fn vex_mmx_encodings_are_rejected_and_the_legacy_form_still_lifts() {
+        with_lib(|lib| {
+            // A VEX prefix cannot name MMX registers, so VEX.pp=00 forms of the
+            // MMX `0F` entries are #UD on hardware. They used to decode as a
+            // 64-bit MMX operation and lift as a silent wrong answer, or trip an
+            // assertion in gen_pinsr. Each stream below is followed by `ret` at
+            // +5 or +4; a rejected instruction leaves the block holding only the
+            // bad encoding with no successor, like the VEX.L=1 case above.
+            for (name, bytes) in [
+                ("pinsrw vex2 pp=00 L=0", [0xc5, 0x00, 0xc4, 0xc0, 0x00, 0xc3].as_slice()),
+                ("pinsrw vex2 pp=00 L=1", [0xc5, 0x10, 0xc4, 0xc0, 0x00, 0xc3].as_slice()),
+                ("psrlw vex pp=00", [0xc5, 0x78, 0x71, 0xd0, 0x01, 0xc3].as_slice()),
+                ("movdq vex pp=00", [0xc5, 0x78, 0x6f, 0xc0, 0xc3].as_slice()),
+                ("pshufw vex pp=00", [0xc5, 0x78, 0x70, 0xc0, 0x1b, 0xc3].as_slice()),
+                ("movd vex pp=00", [0xc5, 0x78, 0x7e, 0xc0, 0xc3].as_slice()),
+            ] {
+                let cfg = recover(lib, |pc| code_at(bytes, pc), [BASE], &Options::default()).unwrap();
+                let block = &cfg.blocks[&BASE];
+                assert_eq!(block.insns, vec![BASE], "{name}: whole stream decoded as valid");
+                // A rejected encoding strands the block: no successor block is
+                // created, so nothing beyond the entry exists.
+                assert_eq!(cfg.blocks.len(), 1, "{name}: a successor block was created");
+                assert!(
+                    block.exits.iter().all(|e| e.kind.local_successors().count() == 0),
+                    "{name}: the rejected encoding produced a continuing exit"
+                );
+            }
+            // The legacy MMX form is encodable and must still decode normally:
+            // one block holding both the PINSRW and the `ret`, ending in a
+            // return rather than being stranded at the first instruction.
+            let legacy = [0x0f, 0xc4, 0xc0, 0x00, 0xc3];
+            let cfg = recover(lib, |pc| code_at(&legacy, pc), [BASE], &Options::default()).unwrap();
+            let block = &cfg.blocks[&BASE];
+            assert_eq!(block.insns, vec![BASE, BASE + 4], "legacy form was rejected");
+            assert_eq!(
+                block.exits.iter().map(|e| e.kind).collect::<Vec<_>>(),
+                vec![ExitKind::Return],
+                "legacy form did not reach its `ret`"
+            );
         });
     }
 

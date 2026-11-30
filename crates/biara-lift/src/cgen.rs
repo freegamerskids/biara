@@ -1902,6 +1902,22 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
         format!("((uint8_t *)&{} + {})", var, num(off))
     }
 
+    /// The name of the CPU-state field a `bytes`-wide access at `off` (relative
+    /// to `biara_cpu`) lands on, if it covers exactly one named field.
+    ///
+    /// `CpuField::off` is env-relative and `emit_cpu_state` adds the margin, so
+    /// the margin is added here too, putting both sides on the `biara_cpu`
+    /// basis the access uses. The width must match as well: a partial read of a
+    /// field is not that field.
+    fn cpu_field_at(&self, off: i64, bytes: u32) -> Option<String> {
+        let margin = self.opts.margin as i64;
+        self.opts
+            .cpu
+            .iter()
+            .find(|c| c.off + margin == off && c.bytes == bytes)
+            .map(|c| ident(&c.name))
+    }
+
     /// Copied data holding `off` (whole access inside one symbol), if any.
     fn data_at(&self, off: u64, bytes: u32) -> Option<&DataSym> {
         if bytes == 0 {
@@ -1945,6 +1961,15 @@ impl<'m, 'a, 'b> Emitter<'m, 'a, 'b> {
                 Root::Value(v) if self.is_alloca(f, v) => self.name(v),
                 _ => "biara_cpu".to_string(),
             };
+            // A CPU-state access that lands exactly on a named field is written
+            // as that field: `biara_cpu.cc_dst`, not a byte cast at an offset.
+            // The field offsets already include the margin, so this only
+            // matches when `b.off` is the access's position in `biara_cpu`.
+            if b.root == Root::Cpu
+                && let Some(field) = self.cpu_field_at(b.off, bytes)
+            {
+                return (format!("{var}.{field}"), raw);
+            }
             if b.off == 0 {
                 return (format!("*({} *)&{}", raw, var), raw);
             }

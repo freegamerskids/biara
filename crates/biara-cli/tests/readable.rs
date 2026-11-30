@@ -254,12 +254,8 @@ fn helpers_see_only_the_cpu_state_they_use() {
         assert!(!body.contains(state), "{state}:\n{body}");
     }
     // The flags reach the CPU state, and only the fields the helper touches
-    // are stored. Named struct fields are not emitted at the store sites, so
-    // the state shows up as byte offsets into `biara_cpu`.
-    assert!(
-        body.matches("(uint8_t *)&biara_cpu + 0x").count() >= 1,
-        "{body}"
-    );
+    // are stored, under their names.
+    assert!(body.contains("biara_cpu.cc_dst = "), "{body}");
 }
 
 #[test]

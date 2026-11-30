@@ -256,6 +256,15 @@ fn minimum_memory_budget_recovers_calls_and_rejects_smaller_limits() {
         report["completeness"]["recovery"]["block_limit_reached"],
         false
     );
+    // 2048 MiB is the minimum, so the coordinator is capped at 1024 and the
+    // remaining half affords exactly one worker share. The startup line reports
+    // the split it actually applied, which is the number a user needs when the
+    // coordinator aborts under an address-space cap.
+    let stderr = String::from_utf8_lossy(&recovered.stderr);
+    assert!(
+        stderr.contains("analysis: memory budget 2048 MiB: coordinator capped at 1024 MiB, 1 worker x 1024 MiB"),
+        "{stderr}"
+    );
 }
 
 #[test]

@@ -202,6 +202,18 @@ pub(crate) fn classify(block: &Block, regs: &Regs, spec: &ArchSpec) -> (Vec<Exit
                     continue;
                 }
                 if h.no_return() {
+                    // A helper whose `noreturn` means "leave the translation
+                    // block and come back" (pause, hlt, mwait) still continues:
+                    // the guest resumes at the instruction end. Dropping the
+                    // state here stranded every instruction after it, so the
+                    // block had no exits and its fallthrough was never lifted.
+                    if spec.resumes_after(block, op) {
+                        left_in_globals(st, &globals, regs, end, &mut constants);
+                        exits.push(Exit {
+                            op: i,
+                            kind: ExitKind::Jump(insn_end(block, i)),
+                        });
+                    }
                     cur = None;
                     continue;
                 }

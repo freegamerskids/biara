@@ -183,6 +183,36 @@ impl<'f> EdgeRanges<'f> {
         None
     }
 
+    /// TEMPORARY diagnostic: print the instruction tree under `value`.
+    fn dbg_walk(&self, value: ValueId, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let pad = "  ".repeat(depth as usize);
+        match self.f.inst(value) {
+            Some(Inst::Bin { op, lhs, rhs, .. }) => {
+                eprintln!("{pad}Bin {op:?}");
+                self.dbg_walk(*lhs, depth + 1);
+                self.dbg_walk(*rhs, depth + 1);
+            }
+            Some(Inst::Zext { from, to, value: v }) => {
+                eprintln!("{pad}Zext {:?}->{:?}", from.int_bits(), to.int_bits());
+                self.dbg_walk(*v, depth + 1);
+            }
+            Some(Inst::Trunc { from, to, value: v }) => {
+                eprintln!("{pad}Trunc {:?}->{:?}", from.int_bits(), to.int_bits());
+                self.dbg_walk(*v, depth + 1);
+            }
+            Some(Inst::Sext { from, to, value: v }) => {
+                eprintln!("{pad}Sext {:?}->{:?}", from.int_bits(), to.int_bits());
+                self.dbg_walk(*v, depth + 1);
+            }
+            Some(other) => eprintln!("{pad}OTHER {other:?}"),
+            None => eprintln!("{pad}<no inst>"),
+        }
+        let _ = self;
+    }
+
     /// Refine `value`'s range at `ctx` given the baseline `base`. Returns the
     /// intersection when non-empty and inside `base`, else `base`.
     pub fn refine(&self, value: ValueId, ctx: ValueId, base: ConstantRange) -> ConstantRange {
@@ -201,6 +231,12 @@ impl<'f> EdgeRanges<'f> {
         } else {
             direct
         };
+        DBG.with(|c| {
+            if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                eprintln!("DBG2 refine value={value:?} block={block:?} direct_full={} refined_full={}", direct.full, refined.full);
+                self.dbg_walk(value, 0);
+            }
+        });
         // Only a narrowing inside the baseline is a fact.
         match base.intersect(&refined) {
             Some(r) if !r.full && r != base => r,

@@ -27,10 +27,6 @@ use biara_ir::{
 const DEPTH: u32 = 24;
 /// Instructions and edges touched per top-level query.
 const VISITS: u32 = 256;
-
-thread_local! {
-    pub static DBG: std::sync::atomic::AtomicUsize = const { std::sync::atomic::AtomicUsize::new(0) };
-}
 /// Distinct phi arms given exact ranges before the rest hull to unknown.
 const JOIN_PATHS: usize = 8;
 
@@ -117,8 +113,20 @@ impl<'f> EdgeRanges<'f> {
     }
 
     /// The value stored to `slot` before `at` in its own block, if any.
+    ///
+    /// `slot` is usually a `gep` into the frame alloca rather than the alloca
+    /// itself (`load(gep(alloc, n))` for a spilled register), so the gep is
+    /// peeled first. Matching only a bare `Alloca` rejected every spilled
+    /// reload, which is why no guard could reach a value read back from a slot.
     fn store_into(&self, slot: ValueId, at: ValueId) -> Option<ValueId> {
-        if !matches!(self.f.inst(slot), Some(Inst::Alloca { .. })) {
+        fn is_slot(f: &Function, v: ValueId) -> bool {
+            match f.inst(v) {
+                Some(Inst::Alloca { .. }) => true,
+                Some(Inst::Gep { base, .. }) => is_slot(f, *base),
+                _ => false,
+            }
+        }
+        if !is_slot(self.f, slot) {
             return None;
         }
         let b = self.block_of(at)?;
@@ -183,36 +191,6 @@ impl<'f> EdgeRanges<'f> {
         None
     }
 
-    /// TEMPORARY diagnostic: print the instruction tree under `value`.
-    fn dbg_walk(&self, value: ValueId, depth: u32) {
-        if depth > 8 {
-            return;
-        }
-        let pad = "  ".repeat(depth as usize);
-        match self.f.inst(value) {
-            Some(Inst::Bin { op, lhs, rhs, .. }) => {
-                eprintln!("{pad}Bin {op:?}");
-                self.dbg_walk(*lhs, depth + 1);
-                self.dbg_walk(*rhs, depth + 1);
-            }
-            Some(Inst::Zext { from, to, value: v }) => {
-                eprintln!("{pad}Zext {:?}->{:?}", from.int_bits(), to.int_bits());
-                self.dbg_walk(*v, depth + 1);
-            }
-            Some(Inst::Trunc { from, to, value: v }) => {
-                eprintln!("{pad}Trunc {:?}->{:?}", from.int_bits(), to.int_bits());
-                self.dbg_walk(*v, depth + 1);
-            }
-            Some(Inst::Sext { from, to, value: v }) => {
-                eprintln!("{pad}Sext {:?}->{:?}", from.int_bits(), to.int_bits());
-                self.dbg_walk(*v, depth + 1);
-            }
-            Some(other) => eprintln!("{pad}OTHER {other:?}"),
-            None => eprintln!("{pad}<no inst>"),
-        }
-        let _ = self;
-    }
-
     /// Refine `value`'s range at `ctx` given the baseline `base`. Returns the
     /// intersection when non-empty and inside `base`, else `base`.
     pub fn refine(&self, value: ValueId, ctx: ValueId, base: ConstantRange) -> ConstantRange {
@@ -231,11 +209,6 @@ impl<'f> EdgeRanges<'f> {
         } else {
             direct
         };
-        DBG.with(|c| {
-            if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-                eprintln!("DBG2 refine value={value:?} block={block:?} direct_full={} refined_full={}", direct.full, refined.full);
-            }
-        });
         // Only a narrowing inside the baseline is a fact.
         match base.intersect(&refined) {
             Some(r) if !r.full && r != base => r,
@@ -324,25 +297,7 @@ impl<'f> EdgeRanges<'f> {
         // the slot, which is the value the guard was established on; without
         // this arm every reloaded length expression stayed a full range.
         if let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(value) {
-            let stored = self.store_into(*ptr, value);
-            DBG.with(|c| {
-                if c.load(std::sync::atomic::Ordering::Relaxed) < 400 {
-                    eprintln!(
-                        "DBG3 Load value={value:?} ptr={ptr:?} stored={stored:?} ptrkind={}",
-                        match self.f.inst(*ptr) {
-                            Some(Inst::Alloca { .. }) => "Alloca",
-                            Some(Inst::Gep { .. }) => "Gep",
-                            Some(Inst::Cast { .. }) => "Cast",
-                            Some(Inst::Load { .. }) => "Load",
-                            Some(Inst::Bin { .. }) => "Bin",
-                            Some(Inst::ExtractValue { .. }) => "ExtractValue",
-                            Some(_) => "other",
-                            None => "noinst",
-                        }
-                    );
-                }
-            });
-            let stored = stored?;
+            let stored = self.store_into(*ptr, value)?;
             let source = self.expression_range(stored, block, depth - 1, budget)?;
             let mask = biara_ir::analysis::mask(ty.int_bits()?);
             return Some(trunc_range(source, mask, width));

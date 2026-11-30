@@ -800,11 +800,6 @@ impl<'a> CallSites<'a> {
         // function the builder currently names.
         let ir = f.ctx().with(f.module_id(), |m| m.module.functions[f.index()].clone());
         let edges = crate::ranges::EdgeRanges::new(&ir);
-        crate::ranges::DBG.with(|c| {
-            if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                eprintln!("DBG ranges.len()={} caller={caller}", ranges.len());
-            }
-        });
         for &(site, i, value, ctx) in &ranges {
             let id = value.as_instruction_value().map(|v| v.ir_id()).unwrap_or(biara_ir::ValueId(u32::MAX));
             if (id.0 as usize) >= ir.values.len() {
@@ -814,11 +809,6 @@ impl<'a> CallSites<'a> {
             let width = value.get_bit_width();
             let base = biara_ir::ConstantRange::full(width);
             let r = edges.refine(id, ctx_id, base);
-            crate::ranges::DBG.with(|c| {
-                if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                    eprintln!("DBG refine id={id:?} w={width} -> full={} lo={:#x} hi={:#x}", r.full, r.lo, r.hi);
-                }
-            });
             if r.full || r.width == 0 {
                 continue;
             }

@@ -268,6 +268,15 @@ impl<'f> EdgeRanges<'f> {
                 }
             }
             BinOp::And => exact_bitwise(&lhs, &rhs, |a, b| a & b)
+                .or_else(|| and_low_mask(&lhs, &rhs))
+                .unwrap_or_else(|| ConstantRange::full(width)),
+            // A shift compiles `n * 2` and every table index scaling. Without
+            // this arm the whole chain above it evaluates to nothing, because
+            // an unhandled op returns `None` and `refine` then reports a full
+            // range, so no `Arg::Range` is ever produced for a masked length.
+            BinOp::Shl => shl_bounded(&lhs, &rhs, width)
+                .unwrap_or_else(|| ConstantRange::full(width)),
+            BinOp::Lshr => shr_bounded(&lhs, &rhs, width)
                 .unwrap_or_else(|| ConstantRange::full(width)),
             BinOp::Or => exact_bitwise(&lhs, &rhs, |a, b| a | b)
                 .unwrap_or_else(|| ConstantRange::full(width)),
@@ -541,6 +550,80 @@ impl<'f> EdgeRanges<'f> {
     }
 }
 
+/// Bound `X & k` for a constant low-bit mask `k`.
+///
+/// `exact_bitwise` enumerates both ranges and gives up past `MAX_PAIRS`
+/// combinations, which an unbounded operand always exceeds. That left the most
+/// common mask in lifted code, `and X, 0xffffffff` from a 32-bit zero-extension
+/// or a `[i & 1]` index, as a full range. `X & k` is a submask of `k` and never
+/// exceeds it; when `k` is a run of low ones every value in `[0, k]` is
+/// reachable, so that interval is exact. Any other `k` has gaps, so this
+/// declines and leaves the answer to the exhaustive path.
+fn and_low_mask(lhs: &ConstantRange, rhs: &ConstantRange) -> Option<ConstantRange> {
+    let (k, other) = match (lhs.single_value(), rhs.single_value()) {
+        (None, Some(k)) => (k, lhs),
+        (Some(k), None) => (k, rhs),
+        // Both constant is folded exactly by `exact_bitwise`.
+        _ => return None,
+    };
+    if k & k.wrapping_add(1) != 0 {
+        return None;
+    }
+    // Never widen: masking can only clear bits, so the result cannot exceed the
+    // operand's own high end. Taking `k` alone would throw away a tighter bound
+    // already established for the operand, which is the whole point of the
+    // guarded-operand transfer above it.
+    if other.full {
+        return Some(ConstantRange::new(0, k, lhs.width));
+    }
+    if other.lo > other.hi {
+        return None;
+    }
+    if other.lo == (other.lo & k) && other.hi == (other.hi & k) {
+        // The whole operand already fits inside the mask, so it is unchanged.
+        return Some(*other);
+    }
+    Some(ConstantRange::new(0, other.hi.min(k), lhs.width))
+}
+
+/// Bound `X << amt` for a constant `amt`.
+///
+/// `n * 2` compiles to a shift, and every table index is scaled by one. Sound
+/// only while nothing shifts out of the top: past that the result wraps and is
+/// no longer a contiguous interval, so this declines instead of guessing. An
+/// exact width-or-wider shift sends every bit out, which is `0` for a single
+/// value and unboundable as a set.
+fn shl_bounded(lhs: &ConstantRange, rhs: &ConstantRange, width: u32) -> Option<ConstantRange> {
+    let amt = rhs.single_value()?;
+    if lhs.full || lhs.lo > lhs.hi {
+        return None;
+    }
+    if amt >= width as u128 {
+        return (lhs.lo == lhs.hi).then(|| ConstantRange::new(0, 0, width));
+    }
+    // Bits needed for the high end, plus the shift, must fit the width.
+    let needed = (128 - lhs.hi.leading_zeros()) + amt as u32;
+    if needed > width {
+        return None;
+    }
+    Some(ConstantRange::new(lhs.lo << amt, lhs.hi << amt, width))
+}
+
+/// Bound `X >> amt` for a constant `amt`. A logical shift never increases a
+/// value, so the high end can only fall.
+fn shr_bounded(lhs: &ConstantRange, rhs: &ConstantRange, width: u32) -> Option<ConstantRange> {
+    let amt = rhs.single_value()?;
+    if lhs.full || lhs.lo > lhs.hi {
+        return None;
+    }
+    // A shift this wide is poison in LLVM rather than zero, so decline instead
+    // of claiming a value for it. Only a single input is safe to name.
+    if amt >= width as u128 {
+        return (lhs.lo == lhs.hi).then(|| ConstantRange::new(0, 0, width));
+    }
+    Some(ConstantRange::new(lhs.lo >> amt, lhs.hi >> amt, width))
+}
+
 fn exact_bitwise(
     lhs: &ConstantRange,
     rhs: &ConstantRange,
@@ -620,5 +703,78 @@ fn negate(p: IntPred) -> IntPred {
         IntPred::Ule => IntPred::Ugt,
         IntPred::Ugt => IntPred::Ule,
         IntPred::Uge => IntPred::Ult,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(v: u128, w: u32) -> ConstantRange {
+        ConstantRange::single(v, w)
+    }
+
+    #[test]
+    fn a_low_bit_mask_bounds_a_value_that_pairs_cannot_enumerate() {
+        // The four suite failures all reduce to this shape: mask an unbounded
+        // value by 0xffffffff. `exact_bitwise` sees 2^64 pairs and bails, so
+        // before this rule the result stayed full and `calls.rs` never produced
+        // an `Arg::Range` for the length.
+        let r = and_low_mask(&ConstantRange::full(64), &c(0xffff_ffff, 64)).expect("bound");
+        assert!(!r.full);
+        assert_eq!((r.lo, r.hi), (0, 0xffff_ffff));
+    }
+
+    #[test]
+    fn a_low_bit_mask_never_widens_an_already_tighter_operand() {
+        // The guard walk bounds `n * 2` to [0, 94]; masking by 0xffffffff must
+        // keep that, not replace it with [0, 0xffffffff]. Losing it here is what
+        // the first version of this rule did.
+        let tight = ConstantRange::new(0, 94, 64);
+        let r = and_low_mask(&tight, &c(0xffff_ffff, 64)).expect("bounded");
+        assert_eq!(
+            (r.lo, r.hi),
+            (0, 94),
+            "mask must not widen a tighter operand"
+        );
+        // An operand that already fits inside the mask is passed through.
+        let inside = ConstantRange::new(0, 47, 64);
+        let kept = and_low_mask(&inside, &c(0xffff_ffff, 64)).expect("bounded");
+        assert_eq!((kept.lo, kept.hi), (0, 47));
+    }
+
+    #[test]
+    fn a_mask_with_gaps_is_left_to_the_exhaustive_path() {
+        // {0,1,4,5} is not [0,5]: claiming the interval would overstate what is
+        // reachable, so the rule must decline.
+        for k in [0b101u128, 0b110, 0b1001] {
+            assert!(
+                and_low_mask(&ConstantRange::full(64), &c(k, 64)).is_none(),
+                "mask {k:#b} has gaps"
+            );
+        }
+    }
+
+    #[test]
+    fn shifting_does_not_invent_a_bound_that_wraps() {
+        // `n * 2` is the shift this had to handle: [0,47] << 1 is [0,94].
+        let r = shl_bounded(&ConstantRange::new(0, 47, 64), &c(1, 64), 64).unwrap();
+        assert_eq!((r.lo, r.hi), (0, 94));
+        // A range whose high end would shift off the top is not an interval any
+        // more, so it must be refused rather than wrapped into a wrong answer.
+        assert!(shl_bounded(&ConstantRange::new(0, 1 << 63, 64), &c(1, 64), 64).is_none());
+        // An unbounded operand gets nothing from a shift either.
+        assert!(shl_bounded(&ConstantRange::full(64), &c(1, 64), 64).is_none());
+    }
+
+    #[test]
+    fn a_logical_shift_cannot_raise_the_high_end() {
+        let r = shr_bounded(&ConstantRange::new(0x1000, 0x2000, 64), &c(4, 64), 64).unwrap();
+        assert_eq!((r.lo, r.hi), (0x100, 0x200));
+        // Shifting the whole width is poison, not zero, so a range is declined
+        // while a single value can still be named.
+        assert!(shr_bounded(&ConstantRange::new(0, 0xffff_ffff, 64), &c(64, 64), 64).is_none());
+        let one = shr_bounded(&ConstantRange::new(7, 7, 64), &c(64, 64), 64).unwrap();
+        assert_eq!((one.lo, one.hi), (0, 0));
     }
 }

@@ -439,6 +439,8 @@ pub struct Function {
 pub struct FuncAttrs {
     /// `noreturn`: calls never fall through.
     pub noreturn: bool,
+    /// `noinline`: keep this function's call boundary in the emitted IR.
+    pub noinline: bool,
     /// Parameter indices that are `noalias`.
     pub noalias_params: BTreeSet<u32>,
     /// Parameter indices carrying `captures(none)`.

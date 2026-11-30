@@ -32,6 +32,167 @@ pub fn simplify(f: &mut Function) {
     }
 }
 
+/// Sink pure instructions whose operands do not dominate their block.
+///
+/// The custom optimisation passes predate LLVM's dominance checker; a cast
+/// can be left in the entry block while its operand is defined in a successor.
+/// LLVM rejects that even though the in-memory IR is otherwise well formed.
+/// Move such a definition down to the lowest common dominator of its uses when
+/// every operand dominates that block. Side-effecting instructions, phis and
+/// allocas are left untouched.
+pub fn sink_dominance(f: &mut Function) {
+    recompute_preds(f);
+    for _ in 0..8 {
+        let doms = Dominators::new(f);
+        let defined = f.defined_in.clone();
+        let mut uses: HashMap<ValueId, BTreeSet<BlockId>> = HashMap::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let block = BlockId(bi as u32);
+            for &i in &b.insts {
+                if let Some(inst) = f.inst(i) {
+                    for op in crate::operands(inst) {
+                        if f.inst(op).is_some() {
+                            uses.entry(op).or_default().insert(block);
+                        }
+                    }
+                }
+            }
+            if let Some(term) = &b.term {
+                for op in term_operands(term) {
+                    if f.inst(op).is_some() {
+                        uses.entry(op).or_default().insert(block);
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for def in 0..f.values.len() {
+            let id = ValueId(def as u32);
+            let Some(Some(db)) = defined.get(def).copied() else {
+                continue;
+            };
+            let Some(inst) = f.inst(id) else {
+                continue;
+            };
+            if !movable(inst) {
+                continue;
+            }
+            let Some(use_blocks) = uses.get(&id) else {
+                continue;
+            };
+            if use_blocks.iter().all(|&u| doms.dominates(db, u)) {
+                continue;
+            }
+            let Some(target) = lca(use_blocks, &doms) else {
+                continue;
+            };
+            let operands: Vec<ValueId> = crate::operands(inst).collect();
+            let operands_ok = operands.iter().all(|&op| {
+                f.inst(op).is_none()
+                    || defined
+                        .get(op.0 as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|d| doms.dominates(d, target))
+            });
+            if !operands_ok || target == db {
+                continue;
+            }
+            // Insert after the last operand definition in the target block.
+            let mut at = 0;
+            for (pos, &i) in f.blocks[target.0 as usize].insts.iter().enumerate() {
+                if operands.contains(&i) {
+                    at = pos + 1;
+                }
+            }
+            f.blocks[db.0 as usize].insts.retain(|&i| i != id);
+            f.blocks[target.0 as usize].insts.insert(at, id);
+            f.defined_in[def] = Some(target);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    order_block_operands(f);
+    recompute_preds(f);
+}
+
+/// Within each block, a pure definition must follow its operand definitions.
+/// The custom passes can hoist a cast to the top of the block while its load
+/// stays below; LLVM checks intra-block dominance too.
+fn order_block_operands(f: &mut Function) {
+    for bi in 0..f.blocks.len() {
+        for _ in 0..16 {
+            let insts = f.blocks[bi].insts.clone();
+            let mut positions = HashMap::new();
+            for (i, &id) in insts.iter().enumerate() {
+                positions.insert(id, i);
+            }
+            let mut moved = false;
+            for (pos, &id) in insts.iter().enumerate() {
+                let Some(inst) = f.inst(id) else { continue };
+                if !movable(inst) {
+                    continue;
+                }
+                let max = crate::operands(inst)
+                    .filter_map(|op| positions.get(&op).copied())
+                    .max();
+                if let Some(max) = max
+                    && max > pos
+                {
+                    let id = f.blocks[bi].insts.remove(pos);
+                    f.blocks[bi].insts.insert(max, id);
+                    moved = true;
+                    break;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+}
+
+fn movable(i: &Inst) -> bool {
+    matches!(
+        i,
+        Inst::Bin { .. }
+            | Inst::Un { .. }
+            | Inst::Rot { .. }
+            | Inst::Icmp { .. }
+            | Inst::Select { .. }
+            | Inst::Trunc { .. }
+            | Inst::Zext { .. }
+            | Inst::Sext { .. }
+            | Inst::Cast { .. }
+            | Inst::Gep { .. }
+            | Inst::ExtractValue { .. }
+            | Inst::InsertValue { .. }
+            | Inst::Freeze { .. }
+    )
+}
+
+fn term_operands(t: &Terminator) -> Vec<ValueId> {
+    match t {
+        Terminator::Ret(Some(v)) => vec![*v],
+        Terminator::CondBr { cond, .. } => vec![*cond],
+        Terminator::Switch { value, .. } => vec![*value],
+        _ => Vec::new(),
+    }
+}
+
+fn lca(blocks: &BTreeSet<BlockId>, doms: &Dominators) -> Option<BlockId> {
+    let mut it = blocks.iter().copied();
+    let mut cur = it.next()?;
+    for b in it {
+        while !doms.dominates(cur, b) {
+            cur = doms.idom(cur)?;
+        }
+    }
+    Some(cur)
+}
+
 /// Replace an instruction's uses with `with`, everywhere in the function.
 pub fn replace_all_uses(f: &mut Function, from: ValueId, with: ValueId) {
     rewrite_uses(f, |id| if id == from { with } else { id });

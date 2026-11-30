@@ -114,7 +114,20 @@ impl<'ctx> BasicValueEnum<'ctx> {
         matches!(self, Self::StructValue(_))
     }
 
-    pub fn set_name(&self, _name: &str) -> Result<(), String> {
+    pub fn set_name(&self, name: &str) -> Result<(), String> {
+        if let Self::PointerValue(v) = self {
+            if let Some(func) = v.func {
+                v.ctx.with_mut(v.ctx.module_id(), |m| {
+                    if let Some(biara_ir::Value::Param { name: slot, .. }) =
+                        m.module.functions.get_mut(func).and_then(|f| {
+                            f.values.get_mut(v.id.0 as usize)
+                        })
+                    {
+                        *slot = name.to_owned();
+                    }
+                });
+            }
+        }
         Ok(())
     }
 
@@ -628,6 +641,7 @@ impl<'ctx> FunctionValue<'ctx> {
                 crate::attributes::AttributeLoc::Function => match attr.kind {
                     "noalias" => {}
                     "noreturn" => f.attrs.noreturn = true,
+                    "noinline" => f.attrs.noinline = true,
                     "biara.c_return" => f.attrs.c_return = attr.string.map(str::to_owned),
                     "memory" => {
                         let v = attr.value;

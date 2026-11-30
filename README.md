@@ -171,7 +171,7 @@ program from the entry point, symbols, exports and unwind tables.
 
 | `--emit` | You get |
 | --- | --- |
-| `llvm` (default) | The internal IR in LLVM's textual syntax; `-O1`..`-O3` run biara's own passes, `--link-helpers` inlines QEMU's helpers |
+| `llvm` (default) | LLVM-compatible textual IR (`.ll`); `-O1`..`-O3` run biara's own passes, `--link-helpers` keeps QEMU helper calls as declarations for the external helpers bitcode/object linked by the consumer |
 | `tcg` | QEMU's TCG ops per translation block |
 | `c` | Compilable C with recovered calling conventions and stack frames |
 | `decomp` | Readable function bodies, dependencies and the evidence behind them |

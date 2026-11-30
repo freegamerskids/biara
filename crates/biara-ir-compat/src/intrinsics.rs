@@ -60,6 +60,12 @@ impl Intrinsic {
         let bits = ty.int_bits().unwrap_or(64);
         let i = biara_ir::Type::Int(bits);
         let b = biara_ir::Type::Int(1);
+        // LLVM intrinsic declarations are overloaded by a type suffix and
+        // their signatures carry the polarity/unknown-bit operands. Keeping
+        // the base name here produced `declare i64 @llvm.ctlz(i64, i64)`,
+        // which llvm-as rejects and which does not match the intrinsic call
+        // shape.
+        let name = format!("{}.i{bits}", self.name);
         let ir = match self.name.as_str() {
             "llvm.uadd.with.overflow"
             | "llvm.sadd.with.overflow"
@@ -71,7 +77,12 @@ impl Intrinsic {
                 params: vec![i.clone(), i.clone()],
                 varargs: false,
             },
-            "llvm.bswap" | "llvm.bitreverse" => biara_ir::FuncType {
+            "llvm.ctlz" | "llvm.cttz" | "llvm.abs" => biara_ir::FuncType {
+                ret: i.clone(),
+                params: vec![i.clone(), b],
+                varargs: false,
+            },
+            "llvm.bswap" | "llvm.bitreverse" | "llvm.ctpop" => biara_ir::FuncType {
                 ret: i.clone(),
                 params: vec![i.clone()],
                 varargs: false,
@@ -92,7 +103,7 @@ impl Intrinsic {
                 varargs: false,
             },
         };
-        Some(module.intrinsic(&self.name, ir))
+        Some(module.intrinsic(&name, ir))
     }
 }
 

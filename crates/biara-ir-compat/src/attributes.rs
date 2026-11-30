@@ -25,6 +25,7 @@ impl Attribute {
             "captures" => "captures",
             "memory" => "memory",
             "noreturn" => "noreturn",
+            "noinline" => "noinline",
             "target-features" => "target-features",
             other => Box::leak(other.to_owned().into_boxed_str()),
         }

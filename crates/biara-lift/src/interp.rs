@@ -514,7 +514,22 @@ fn float_helper(name: &str, args: &[u128]) -> Option<u128> {
 ///
 /// These lower to a call in the IR rather than to arithmetic, so an
 /// interpreter has to give them their meaning.
+/// LLVM's intrinsic declarations are overloaded with a `.iN` suffix; the
+/// custom IR now uses those names so the textual output is valid. The
+/// interpreter's cases are on the base name.
+fn intrinsic_base(name: &str) -> &str {
+    if let Some((base, suffix)) = name.rsplit_once('.')
+        && let Some(width) = suffix.strip_prefix('i')
+        && !width.is_empty()
+        && width.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    name
+}
+
 fn intrinsic(name: &str, args: &[u128], f: &Function, ty: &Type) -> Option<u128> {
+    let name = intrinsic_base(name);
     // Funnel shifts yield a plain integer, not a struct.
     if let Some(bits) = ty.int_bits() {
         // Unary intrinsics first: the funnel-shift path below needs three

@@ -1,0 +1,15 @@
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -2810,8 +2810,10 @@
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_next(s);
+-    gen_helper_pause(tcg_env);
+-    s->base.is_jmp = DISAS_NORETURN;
++    /* PAUSE is a hint: end the TB at the next instruction rather than
++       calling the noreturn helper, which leaves the main loop and makes
++       the lifted block end in an unreachable call. */
++    s->base.is_jmp = DISAS_EOB_NEXT;
+ }
+ 
+ static void gen_PCMPESTRI(DisasContext *s, X86DecodedInsn *decode)

@@ -1655,7 +1655,12 @@ impl<'a> Ctx<'a> {
                     outs.push(Out::Block(next, after));
                 }
             }
-            Some(ExitKind::IndirectJump { .. }) => match self.cfg.jump_tables.get(&bb.pc()) {
+            Some(
+                ExitKind::IndirectJump { .. }
+                | ExitKind::PointerTailCall { .. }
+                | ExitKind::ComputedIndex
+                | ExitKind::RegisterTarget,
+            ) => match self.cfg.jump_tables.get(&bb.pc()) {
                 Some(targets) => {
                     facts.use_val(st.regs[self.pc as usize]);
                     for &t in targets {
@@ -1682,11 +1687,6 @@ impl<'a> Ctx<'a> {
                 }
             },
             Some(ExitKind::Trap) => {}
-            Some(
-                ExitKind::PointerTailCall { .. }
-                | ExitKind::ComputedIndex
-                | ExitKind::RegisterTarget,
-            ) => outs.push(Out::Leave(st)),
             Some(ExitKind::Return) => outs.push(Out::Leave(st)),
             // An exit that classification did not reach: nothing known.
             None => {}

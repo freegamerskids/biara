@@ -267,7 +267,7 @@ fn lift(a: LiftArgs) -> Result<()> {
         .ok_or_else(|| anyhow!("memory budget overflow"))?;
     let decomp_options = parallelism::resolve(a.jobs, memory_bytes)?;
     let annotations = service::load_annotations(a.annotations.as_deref())?;
-    let (image, cfg, lib) = recover(
+    let (image, mut cfg, lib) = recover(
         &a.binary,
         &a.at,
         a.libtcg.as_deref(),
@@ -283,6 +283,9 @@ fn lift(a: LiftArgs) -> Result<()> {
             callback_state: a.callback_state,
         },
     )?;
+    if matches!(a.emit, Emit::Cfg | Emit::Llvm) {
+        biara_lift::finish_dispatch_exits(&mut cfg);
+    }
     let machine = biara_lift::analysis_machine()?;
     report_issues(&cfg);
     eprintln!(

@@ -385,7 +385,7 @@ pub fn recover_resolving<'c>(
             state.callback_entries,
         );
         if pending.is_empty() {
-            finish_dispatch_exits(&mut cfg);
+            // finish_dispatch_exits(&mut cfg);
             return Ok(cfg);
         }
         if round >= opts.max_rounds {
@@ -409,7 +409,7 @@ pub fn recover_resolving<'c>(
                 }
             }
             cfg.recovery.resolution_limit_reached = true;
-            finish_dispatch_exits(&mut cfg);
+            // finish_dispatch_exits(&mut cfg);
             return Ok(cfg);
         }
         round += 1;
@@ -629,7 +629,7 @@ pub fn recover_resolving<'c>(
             state.callback_entries,
         );
         if !changed {
-            finish_dispatch_exits(&mut cfg);
+            // finish_dispatch_exits(&mut cfg);
             return Ok(cfg);
         }
         previous = cfg;
@@ -640,7 +640,7 @@ pub fn recover_resolving<'c>(
 /// broken resolution) becomes that explicit exit kind, unless a table-entry
 /// limit cut the site. This keeps `unknown_indirect_jump` for genuine gaps and
 /// does not launder a limit into a data-dependence claim.
-fn finish_dispatch_exits(cfg: &mut Cfg) {
+pub fn finish_dispatch_exits(cfg: &mut Cfg) {
     let resolved: BTreeSet<u64> = cfg
         .jump_tables
         .iter()

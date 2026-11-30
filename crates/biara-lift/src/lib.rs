@@ -55,6 +55,7 @@ pub mod output;
 mod packages;
 pub mod signatures;
 mod tables;
+pub use tables::finish_dispatch_exits;
 pub(crate) mod tokens;
 
 pub use biara_proto::{

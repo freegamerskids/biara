@@ -328,8 +328,17 @@ impl<'f> EdgeRanges<'f> {
             DBG.with(|c| {
                 if c.load(std::sync::atomic::Ordering::Relaxed) < 400 {
                     eprintln!(
-                        "DBG3 Load value={value:?} ptr={ptr:?} stored={stored:?} ptr_is_alloca={}",
-                        matches!(self.f.inst(*ptr), Some(Inst::Alloca { .. }))
+                        "DBG3 Load value={value:?} ptr={ptr:?} stored={stored:?} ptrkind={}",
+                        match self.f.inst(*ptr) {
+                            Some(Inst::Alloca { .. }) => "Alloca",
+                            Some(Inst::Gep { .. }) => "Gep",
+                            Some(Inst::Cast { .. }) => "Cast",
+                            Some(Inst::Load { .. }) => "Load",
+                            Some(Inst::Bin { .. }) => "Bin",
+                            Some(Inst::ExtractValue { .. }) => "ExtractValue",
+                            Some(_) => "other",
+                            None => "noinst",
+                        }
                     );
                 }
             });

@@ -550,11 +550,15 @@ fn branch_into_block_splits_it() {
 }
 
 #[test]
-fn noreturn_callee_cuts_return_site() {
+fn direct_call_to_noreturn_callee_keeps_return_site() {
     let (_, cfg) = recover_at(&[addr(biara_t_calls_trap)]);
     let f = &cfg.functions[&addr(biara_t_calls_trap)];
     assert!(!cfg.functions[&addr(biara_t_trap)].returns);
-    assert!(!f.blocks.contains(&(addr_of!(biara_t_after_trap) as u64)));
+    // A direct call's continuation is the caller's own code. Keep it even
+    // when the callee is classified non-returning: returnability is computed
+    // optimistically and can be under-approximated, and dropping the
+    // continuation truncates the caller's post-call epilogue.
+    assert!(f.blocks.contains(&(addr_of!(biara_t_after_trap) as u64)));
     assert!(f.returns, "the other path returns");
 }
 

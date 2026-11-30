@@ -4,8 +4,8 @@
 //! start of another (re-translating with a smaller instruction budget when a
 //! branch lands inside an existing block). Functions are the blocks reachable
 //! from an entry through intra-procedural exits. A call's return site belongs
-//! to the caller when a possible callee may return; exhaustive nonreturning
-//! indirect target sets cut that continuation, but partial sets cannot. That
+//! to the caller whenever the call is direct; exhaustive nonreturning indirect
+//! target sets cut an indirect call's continuation, but partial sets cannot. That
 //! and the set of functions are computed to a fixpoint. `Cfg::issues` reports
 //! unknown non-import edges, translation failures, and recovery budget limits.
 //! With `Options::discovery`, code pointers (from data and constants recovered
@@ -841,9 +841,11 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                     | ExitKind::RegisterTarget => *has_return = true,
                     ExitKind::Call { target, ret } => {
                         f.calls.insert(target);
-                        if self.callee_returns(target) {
-                            work.push(ret);
-                        }
+                        // The continuation is the caller's own code even when
+                        // the callee is not yet known to return. Dropping it
+                        // loses the caller's post-call epilogue when a known
+                        // callee's returnability is under-approximated.
+                        work.push(ret);
                     }
                     ExitKind::IndirectCall { ret, slot } => {
                         let targets = self.opts.indirect_calls.get(&a);
@@ -1436,6 +1438,44 @@ mod tests {
             let cfg = recover_from(lib, |pc| code_at(&jumps, pc), [BASE], &opts, cfg).unwrap();
             assert!(!cfg.functions[&BASE].returns);
             assert!(cfg.issues().next().is_none());
+        });
+    }
+
+    #[test]
+    fn direct_call_keeps_continuation_when_callee_returnability_is_under_approximated() {
+        with_lib(|lib| {
+            // caller: call BASE+0x100; ret at BASE+5.
+            // callee: call rax; ret at BASE+0x102. The indirect target set below
+            // claims the call cannot return, so the callee is classified
+            // non-returning even though its own return instruction is valid.
+            let mut bytes = vec![0xc3; 0x300];
+            bytes[..6].copy_from_slice(&[0xe8, 0xfb, 0x00, 0x00, 0x00, 0xc3]);
+            bytes[0x100..0x103].copy_from_slice(&[0xff, 0xd0, 0xc3]);
+            bytes[0x200..0x202].copy_from_slice(&[0xeb, 0xfe]); // non-returning loop
+            let mut opts = Options::default();
+            opts.indirect_calls.insert(
+                BASE + 0x100,
+                IndirectTargets {
+                    targets: BTreeSet::from([BASE + 0x200]),
+                    complete: true,
+                    skipped: false,
+                },
+            );
+            let cfg = recover(
+                lib,
+                |pc| code_at(&bytes, pc),
+                [BASE, BASE + 0x100],
+                &opts,
+            )
+            .unwrap();
+            let callee = &cfg.functions[&(BASE + 0x100)];
+            assert!(!callee.returns, "the test setup needs an under-approximation");
+            assert!(!callee.blocks.contains(&(BASE + 0x102)));
+            assert!(
+                cfg.functions[&BASE].blocks.contains(&(BASE + 5)),
+                "a direct call's continuation must be lifted even when the callee is classified non-returning"
+            );
+            assert!(cfg.functions[&BASE].returns);
         });
     }
 

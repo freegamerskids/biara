@@ -324,7 +324,16 @@ impl<'f> EdgeRanges<'f> {
         // the slot, which is the value the guard was established on; without
         // this arm every reloaded length expression stayed a full range.
         if let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(value) {
-            let stored = self.store_into(*ptr, value)?;
+            let stored = self.store_into(*ptr, value);
+            DBG.with(|c| {
+                if c.load(std::sync::atomic::Ordering::Relaxed) < 400 {
+                    eprintln!(
+                        "DBG3 Load value={value:?} ptr={ptr:?} stored={stored:?} ptr_is_alloca={}",
+                        matches!(self.f.inst(*ptr), Some(Inst::Alloca { .. }))
+                    );
+                }
+            });
+            let stored = stored?;
             let source = self.expression_range(stored, block, depth - 1, budget)?;
             let mask = biara_ir::analysis::mask(ty.int_bits()?);
             return Some(trunc_range(source, mask, width));

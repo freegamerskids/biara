@@ -800,7 +800,16 @@ impl<'a> CallSites<'a> {
         // The ranges belong to the function being lifted, not to whichever
         // function the builder currently names.
         let ir = f.ctx().with(f.module_id(), |m| m.module.functions[f.index()].clone());
-        let edges = crate::ranges::EdgeRanges::new(&ir);
+        // The convention facts let the slot walk cross a call when the slot is
+        // provably in this caller's own frame, outside the callee's home and
+        // argument area. Without them every call would clobber every slot.
+        let frame = crate::ranges::FrameFacts {
+            sp_home: self.info.globals[self.sp as usize].mem_offset,
+            home: self.home.1.max(0) as u64,
+            ret_word: self.home.0.max(0) as u64,
+            arg_homes: self.args.iter().map(|&(_, off)| off).collect(),
+        };
+        let edges = crate::ranges::EdgeRanges::with_frame(&ir, Some(frame));
         for &(site, i, value, ctx) in &ranges {
             let id = value.as_instruction_value().map(|v| v.ir_id()).unwrap_or(biara_ir::ValueId(u32::MAX));
             if (id.0 as usize) >= ir.values.len() {

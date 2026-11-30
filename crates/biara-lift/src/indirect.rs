@@ -49,15 +49,27 @@ pub struct SiteResolution {
 /// Read `len` bytes of guest memory at `addr`.
 pub type ReadFn<'a> = &'a dyn Fn(u64, usize) -> Option<Vec<u8>>;
 
-/// Every site in `f`, with the targets each can reach.
+/// Every site in `f`, with the targets each can reach. No calling-convention
+/// facts are assumed, so a call always clobbers a guest slot.
 pub fn indirect_targets(f: &Function, read: ReadFn<'_>, max_entries: u64) -> BTreeMap<u64, SiteResolution> {
+    indirect_targets_with(f, read, max_entries, None)
+}
+
+/// Same resolution, with the caller's ABI facts available to prove that a
+/// stack slot outside the callee's frame survives a call.
+pub fn indirect_targets_with(
+    f: &Function,
+    read: ReadFn<'_>,
+    max_entries: u64,
+    frame: Option<&crate::ranges::FrameFacts>,
+) -> BTreeMap<u64, SiteResolution> {
     let mut out: BTreeMap<u64, SiteResolution> = BTreeMap::new();
     let sites = marker_sites(f);
     if sites.is_empty() {
         return out;
     }
     let doms = Dominators::new(f);
-    let edges = crate::ranges::EdgeRanges::new(f);
+    let edges = crate::ranges::EdgeRanges::with_frame(f, frame.cloned());
     for (call, site, root) in sites {
         let mut res = resolve_site(f, &doms, &edges, call, root, read, max_entries);
         res.complete &= out.get(&site).map(|r| r.complete).unwrap_or(true);
@@ -120,7 +132,9 @@ fn resolve_site(
     let ev = Evaluator {
         f,
         read,
+        edges,
         holes: Vec::new(),
+        load_choice: None,
     };
     // A fully constant target needs no enumeration.
     if let Some(direct) = ev.eval(root, 0) {
@@ -134,7 +148,7 @@ fn resolve_site(
     }
 
     // Pick the node with the fewest candidate values.
-    let mut best: Option<(ValueId, ConstantRange, u64)> = None;
+    let mut best: Option<(ValueId, ConstantRange, u64, bool)> = None;
     for &n in chain.iter().rev() {
         // Value ids are per function: an id from another arena has no type
         // here and cannot be a candidate.
@@ -186,7 +200,7 @@ fn resolve_site(
                         if edges.relative_same_under_casts(*lhs, n)
                 )
             }) || edges.relative_guard_range(n, call_block).is_some());
-        let candidate: (ValueId, ConstantRange, u64) = if !(r.full || r.width == 0) {
+        let candidate: (ValueId, ConstantRange, u64, bool) = if !(r.full || r.width == 0) {
             let span = (r.hi.wrapping_sub(r.lo) & m).wrapping_add(1);
             let step = stride_of(f, n).max(1);
             let count = span.div_ceil(step);
@@ -195,28 +209,66 @@ fn resolve_site(
                 res.skipped = true;
                 continue;
             }
-            (n, r, count as u64)
+            (n, r, count as u64, false)
         } else if indexed {
             // The window is a probe, not a proof: an index outside it would
-            // be missed, so the site never claims to be exhaustive.
+            // be missed. A different candidate may still prove the site
+            // exhaustive, so the probe only clears `complete` if it is the
+            // candidate that gets enumerated.
             let window = max_entries.min(64) as u128;
             res.limited = true;
             res.skipped = true;
-            res.complete = false;
-            (n, ConstantRange::new(0, window.saturating_sub(1), width), window as u64)
+            (
+                n,
+                ConstantRange::new(0, window.saturating_sub(1), width),
+                window as u64,
+                true,
+            )
         } else {
             continue;
         };
         best = Some(match best {
             None => candidate,
-            Some((_, br, bc)) if candidate.2 < bc => candidate,
+            Some((_, _, bc, _)) if candidate.2 < bc => candidate,
             Some(other) => other,
         });
     }
-    let Some((node, range, _)) = best else {
-        res.complete = false;
+    let Some((node, range, _, probe)) = best else {
+        // No value in the chain has a usable interval. The chain may still
+        // end at a guest reload whose reaching stores disagree at a merge:
+        // the load is then one of a finite set of known values, and each can
+        // be tried in turn. `reaching_values` returns `None` for a path with
+        // no store or any clobber, so this never guesses an alternative.
+        let Some((load, alternatives)) = chain_alternatives(f, edges, &chain) else {
+            res.complete = false;
+            return res;
+        };
+        if alternatives.len() as u64 > max_entries {
+            res.limited = true;
+            res.skipped = true;
+            res.complete = false;
+            return res;
+        }
+        for stored in &alternatives {
+            let ev = Evaluator {
+                f,
+                read,
+                edges,
+                holes: Vec::new(),
+                load_choice: Some((load, *stored)),
+            };
+            match ev.eval(root, 0) {
+                Some(target) => {
+                    res.targets.insert(target as u64);
+                }
+                None => res.complete = false,
+            }
+        }
         return res;
     };
+    if probe {
+        res.complete = false;
+    }
 
     // Evaluate the root for every candidate, keeping the feasible ones.
     let step = stride_of(f, node).max(1);
@@ -226,7 +278,9 @@ fn resolve_site(
         let ev = Evaluator {
             f,
             read,
+            edges,
             holes: vec![(node, k)],
+            load_choice: None,
         };
         match ev.eval(root, 0) {
             Some(target) => {
@@ -276,7 +330,7 @@ fn stride_of(f: &Function, v: ValueId) -> u128 {
 }
 
 /// The chain from `root` down to its single non-constant leaf, root first.
-fn variable_chain(f: &Function, ev: &Evaluator<'_, '_>, root: ValueId) -> Vec<ValueId> {
+fn variable_chain(f: &Function, ev: &Evaluator<'_, '_, '_>, root: ValueId) -> Vec<ValueId> {
     let mut chain = Vec::new();
     let mut v = root;
     for _ in 0..=MAX_DEPTH {
@@ -305,15 +359,17 @@ fn variable_chain(f: &Function, ev: &Evaluator<'_, '_>, root: ValueId) -> Vec<Va
         if matches!(inst, Inst::Store { .. }) {
             return chain;
         }
-        // A load of a local slot reads what was stored there: follow the
-        // stored value, not the slot's address. Descending into the alloca
-        // would make the slot itself the enumerate variable, which no
-        // enumeration can resolve.
+        // A load of a local slot or a guest-stack slot reads what was stored
+        // there: follow the stored value, not the slot's address. Descending
+        // into the address would make the slot itself the enumerate variable
+        // and, for a stub frame whose address arithmetic happens to be masked,
+        // could enumerate unrelated guest bytes as table entries. A guest slot
+        // whose reaching store is not provable settles the chain as unknown.
         if let Inst::Load { ptr, .. } = inst
             && ((*ptr).0 as usize) < f.values.len()
-            && matches!(f.inst(*ptr), Some(Inst::Alloca { .. }))
+            && (crate::ranges::is_local_slot(f, *ptr) || ev.edges.is_frame_slot(*ptr))
         {
-            match ev.last_store(*ptr, v) {
+            match ev.load_value(v) {
                 Some(stored) => {
                     v = stored;
                     continue;
@@ -339,14 +395,41 @@ fn variable_chain(f: &Function, ev: &Evaluator<'_, '_>, root: ValueId) -> Vec<Va
     Vec::new()
 }
 
-/// A symbolic evaluator with some values fixed.
-struct Evaluator<'a, 'f> {
-    f: &'f Function,
-    read: ReadFn<'a>,
-    holes: Vec<(ValueId, u128)>,
+/// A load in the chain whose reaching stores disagree, with the full set of
+/// values it can read. Only a load whose every path reaches a store (and whose
+/// slot sees no clobber) yields a set; anything else is left unresolved.
+fn chain_alternatives(
+    f: &Function,
+    edges: &crate::ranges::EdgeRanges<'_>,
+    chain: &[ValueId],
+) -> Option<(ValueId, Vec<ValueId>)> {
+    for &v in chain.iter().rev() {
+        if !matches!(f.inst(v), Some(Inst::Load { .. })) {
+            continue;
+        }
+        if let Some(values) = edges.reaching_values(v) {
+            if values.len() >= 2 {
+                return Some((v, values));
+            }
+        }
+    }
+    None
 }
 
-impl<'f> Evaluator<'_, 'f> {
+/// A symbolic evaluator with some values fixed.
+struct Evaluator<'a, 'f, 'e> {
+    f: &'f Function,
+    read: ReadFn<'a>,
+    /// Slot and guard facts: guest reloads resolve through the store that
+    /// reaches them, not through the slot's address.
+    edges: &'e crate::ranges::EdgeRanges<'f>,
+    holes: Vec<(ValueId, u128)>,
+    /// A merge can leave one load with several reaching stores. Enumerating
+    /// the alternatives fixes this load to one of them.
+    load_choice: Option<(ValueId, ValueId)>,
+}
+
+impl<'f> Evaluator<'_, 'f, '_> {
     /// The value most recently stored to `slot` before instruction `at`.
     /// A store earlier in `at`'s own block settles it. Otherwise every
     /// predecessor must agree, walking back to the entry: a path on which
@@ -391,6 +474,19 @@ impl<'f> Evaluator<'_, 'f> {
             }
         }
         agreed
+    }
+
+    /// The value a load reads: a local slot through the per-slot walk below,
+    /// a guest-stack slot through the shared reaching-store analysis (which
+    /// applies the aliasing and call-clobber rules).
+    fn load_value(&self, load: ValueId) -> Option<ValueId> {
+        let Some(Inst::Load { ptr, .. }) = self.f.inst(load) else {
+            return None;
+        };
+        if crate::ranges::is_local_slot(self.f, *ptr) {
+            return self.last_store(*ptr, load);
+        }
+        self.edges.reaching_value(load)
     }
 
     /// The last store to `slot` in `block`, scanning back from `at` (or from
@@ -463,6 +559,11 @@ impl<'f> Evaluator<'_, 'f> {
                 }
                 Inst::Load { ty, ptr, .. } => {
                     let w = ty.int_bits()?;
+                    if let Some((chosen, stored)) = self.load_choice
+                        && chosen == v
+                    {
+                        return self.eval(stored, depth + 1);
+                    }
                     // A load of a local slot reads what the last store to it
                     // wrote. The lifter spills every value this way, so a
                     // table base or an index is usually one load from where
@@ -474,6 +575,15 @@ impl<'f> Evaluator<'_, 'f> {
                             return self.eval(v, depth + 1);
                         }
                         return None;
+                    }
+                    // A guest-stack reload is as good as the store that
+                    // reaches it: `-O0` recomputes `inttoptr(add(sp, k))` for
+                    // every access, and without this the spilled table index
+                    // never resolves. The store's value has the load's width;
+                    // masking is redundant but keeps the transfer explicit.
+                    if let Some(stored) = self.edges.reaching_value(v) {
+                        let value = self.eval(stored, depth + 1)?;
+                        return Some(value & biara_ir::analysis::mask(w));
                     }
                     let addr = self.eval(*ptr, depth + 1)?;
                     let bytes = (w as usize).div_ceil(8);

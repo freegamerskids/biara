@@ -29,6 +29,57 @@ const DEPTH: u32 = 24;
 const VISITS: u32 = 256;
 /// Distinct phi arms given exact ranges before the rest hull to unknown.
 const JOIN_PATHS: usize = 8;
+/// Blocks scanned while finding the store that reaches one load.
+const SLOT_BLOCKS: usize = 4096;
+
+/// Calling-convention facts a caller may supply so a stack slot can be shown
+/// to survive a call. A function lifted on its own has no ABI information in
+/// its IR, so [`EdgeRanges::new`] leaves this `None` and every call counts as
+/// a write to every guest slot.
+#[derive(Clone, Debug, Default)]
+pub struct FrameFacts {
+    /// Env home offset of the guest stack pointer.
+    pub sp_home: i64,
+    /// Bytes above the stack pointer at a call that the callee owns
+    /// (Win64's 32-byte home space; zero where the convention reserves none).
+    pub home: u64,
+    /// Bytes of the return address the call pushes above the callee's frame.
+    pub ret_word: u64,
+    /// Env home offsets of the integer argument registers.
+    pub arg_homes: Vec<i64>,
+}
+
+/// Where a pointer value can point, to the extent the function proves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddressSpace {
+    /// The lifted `env` pointer (CPU state). Never guest memory.
+    Env { off: i64 },
+    /// A builder-local `alloca` and a constant byte offset.
+    Local { root: ValueId, off: i64 },
+    /// Guest memory: a fixed base and a constant byte offset.
+    Guest { base: GuestBase, off: u64 },
+}
+
+/// The base a guest address expression is relative to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestBase {
+    /// A constant address, folded into the offset.
+    Const,
+    /// An SSA value. Values are computed once, so the same id plus the same
+    /// offset is the same address for every execution of the function.
+    Value(ValueId),
+}
+
+/// What a store does to a load's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreEffect {
+    /// The store defines the value the load reads.
+    Reaching,
+    /// The store provably touches a different address.
+    Disjoint,
+    /// The store may touch the slot but does not fully define it.
+    Clobber,
+}
 
 /// Refinement state for one function, reused across a batch of queries.
 pub struct EdgeRanges<'f> {
@@ -36,10 +87,18 @@ pub struct EdgeRanges<'f> {
     doms: Dominators,
     /// The sole predecessor of a block, or `None` when it has 0 or 2+.
     single_pred: Vec<Option<BlockId>>,
+    /// Caller-supplied convention facts, when the caller has them.
+    frame: Option<FrameFacts>,
 }
 
 impl<'f> EdgeRanges<'f> {
     pub fn new(f: &'f Function) -> Self {
+        Self::with_frame(f, None)
+    }
+
+    /// Same refinement, with calling-convention facts available to prove that
+    /// a stack slot outside the callee's frame survives a call.
+    pub fn with_frame(f: &'f Function, frame: Option<FrameFacts>) -> Self {
         let doms = Dominators::new(f);
         let mut single_pred = vec![None; f.blocks.len()];
         let mut seen = vec![false; f.blocks.len()];
@@ -60,6 +119,7 @@ impl<'f> EdgeRanges<'f> {
             f,
             doms,
             single_pred,
+            frame,
         }
     }
 
@@ -70,9 +130,20 @@ impl<'f> EdgeRanges<'f> {
     /// mask. Anything else is left full — a partial bound here would be a
     /// guess about the operand, not a fact about the result.
     pub fn defined_range(&self, value: ValueId) -> Option<ConstantRange> {
-        let w = self.width_of(value)?;
+        // A reload reads the value its reaching store wrote, so the mask that
+        // bounds that value bounds the reload too. Without this an index
+        // spilled to the guest stack and reloaded lost the bound its own
+        // definition gave it.
+        let mut cur = value;
+        for _ in 0..8 {
+            match self.reaching_value(cur) {
+                Some(stored) => cur = stored,
+                None => break,
+            }
+        }
+        let w = self.width_of(cur)?;
         let m = biara_ir::analysis::mask(w);
-        let Some(Inst::Bin { op: BinOp::And, lhs, rhs, .. }) = self.f.inst(value) else {
+        let Some(Inst::Bin { op: BinOp::And, lhs, rhs, .. }) = self.f.inst(cur) else {
             return None;
         };
         let mask = match (self.const_value(*lhs), self.const_value(*rhs)) {
@@ -102,10 +173,17 @@ impl<'f> EdgeRanges<'f> {
                 | Some(Inst::Sext { value, .. })
                 | Some(Inst::Trunc { value, .. })
                 | Some(Inst::Cast { value, .. }) => v = *value,
-                Some(Inst::Load { ptr, .. }) => match self.store_into(*ptr, v) {
-                    Some(w) => v = w,
-                    None => return v,
-                },
+                Some(Inst::Load { ptr, .. }) => {
+                    let stored = if is_local_slot(self.f, *ptr) {
+                        self.store_into(*ptr, v)
+                    } else {
+                        self.reaching_value(v)
+                    };
+                    match stored {
+                        Some(w) => v = w,
+                        None => return v,
+                    }
+                }
                 _ => return v,
             }
         }
@@ -119,14 +197,7 @@ impl<'f> EdgeRanges<'f> {
     /// peeled first. Matching only a bare `Alloca` rejected every spilled
     /// reload, which is why no guard could reach a value read back from a slot.
     fn store_into(&self, slot: ValueId, at: ValueId) -> Option<ValueId> {
-        fn is_slot(f: &Function, v: ValueId) -> bool {
-            match f.inst(v) {
-                Some(Inst::Alloca { .. }) => true,
-                Some(Inst::Gep { base, .. }) => is_slot(f, *base),
-                _ => false,
-            }
-        }
-        if !is_slot(self.f, slot) {
+        if !is_local_slot(self.f, slot) {
             return None;
         }
         let b = self.block_of(at)?;
@@ -136,6 +207,498 @@ impl<'f> EdgeRanges<'f> {
             Some(Inst::Store { ptr, value, .. }) if *ptr == slot => Some(*value),
             _ => None,
         })
+    }
+
+    /// Where `v` can point, as far as this function proves.
+    ///
+    /// Constants, `add`/`sub` of constants, `gep` and representation casts are
+    /// folded, so two separately computed `add(sp, -24)` addresses reduce to
+    /// the same `(base, offset)` even when their value ids differ. Arithmetic
+    /// is only folded at 64 bits: an `add i32` wraps at 32 and combining its
+    /// constant with a 64-bit offset would name a different address. Anything
+    /// else becomes the guest base itself, which is exact (an SSA value has
+    /// one value) and conservative for aliasing (a different base may point
+    /// at the same byte, so it counts as a may-alias).
+    fn address_space(&self, v: ValueId) -> AddressSpace {
+        let mut cur = v;
+        let mut off: u64 = 0;
+        for _ in 0..64 {
+            if !self.in_arena(cur) {
+                break;
+            }
+            match self.f.value(cur) {
+                Value::Const(Constant::Zero) => {
+                    return AddressSpace::Guest {
+                        base: GuestBase::Const,
+                        off,
+                    };
+                }
+                Value::Const(c) => {
+                    if let Some(k) = c.as_u128() {
+                        return AddressSpace::Guest {
+                            base: GuestBase::Const,
+                            off: off.wrapping_add(k as u64),
+                        };
+                    }
+                    break;
+                }
+                Value::Param { ty: Type::Ptr, index: 0, .. }
+                    if self.f.params.len() == 1 && self.f.params[0] == cur =>
+                {
+                    return AddressSpace::Env { off: off as i64 };
+                }
+                Value::Param { .. } => {
+                    return AddressSpace::Guest {
+                        base: GuestBase::Value(cur),
+                        off,
+                    };
+                }
+                Value::Inst(inst) => match inst {
+                    Inst::Alloca { .. } => {
+                        return AddressSpace::Local {
+                            root: cur,
+                            off: off as i64,
+                        };
+                    }
+                    Inst::Gep { base, offset } => {
+                        off = off.wrapping_add(*offset as u64);
+                        cur = *base;
+                    }
+                    Inst::Cast { value, .. } => cur = *value,
+                    Inst::Bin {
+                        op: BinOp::Add,
+                        ty,
+                        lhs,
+                        rhs,
+                    } if ty.int_bits() == Some(64) => {
+                        if let Some(k) = self.const_value(*rhs) {
+                            off = off.wrapping_add(k as u64);
+                            cur = *lhs;
+                        } else if let Some(k) = self.const_value(*lhs) {
+                            off = off.wrapping_add(k as u64);
+                            cur = *rhs;
+                        } else {
+                            break;
+                        }
+                    }
+                    Inst::Bin {
+                        op: BinOp::Sub,
+                        ty,
+                        lhs,
+                        rhs,
+                    } if ty.int_bits() == Some(64) => {
+                        if let Some(k) = self.const_value(*rhs) {
+                            off = off.wrapping_sub(k as u64);
+                            cur = *lhs;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                },
+            }
+        }
+        AddressSpace::Guest {
+            base: GuestBase::Value(cur),
+            off,
+        }
+    }
+
+    /// Whether the pointer names a guest slot based on a value fixed for the
+    /// whole invocation: an entry register (its load lives in the entry block)
+    /// or a parameter. A reload of such a slot is a spill, not a table probe,
+    /// so its address arithmetic must not be mined for table indices.
+    pub(crate) fn is_frame_slot(&self, ptr: ValueId) -> bool {
+        match self.address_space(ptr) {
+            AddressSpace::Guest {
+                base: GuestBase::Value(b),
+                ..
+            } => {
+                matches!(self.f.value(b), Value::Param { .. })
+                    || self.block_of(b) == self.f.entry
+            }
+            _ => false,
+        }
+    }
+
+    /// The value a load reads, when one store provably reaches it.
+    ///
+    /// Walk the control-flow graph backwards from the load. Each path must
+    /// reach one store that exactly covers the load (same slot, same width);
+    /// every such store must write the same value, so the load is that value
+    /// on every execution. Anything else declines:
+    ///
+    /// - a store that may alias the slot but does not exactly cover it is a
+    ///   clobber (it may have written part or all of the slot);
+    /// - a path to the function entry with no store means the slot already
+    ///   held an unknown value (an incoming parameter spill, for example);
+    /// - a call may write any guest slot. It is only crossed when the ABI
+    ///   facts prove the slot lies in the caller's own frame at or above the
+    ///   stack pointer at the call and outside the callee's home/argument
+    ///   area, no argument points at it, and the callee's frame (which starts
+    ///   below that stack pointer) cannot reach it. With no facts, it is a
+    ///   clobber: "unsure" always falls on the conservative side.
+    ///
+    /// The walk is a backward may-analysis over block states, so a store that
+    /// executes after the load on a loop back edge is still seen as a possible
+    /// reaching store (the initial block is rescanned without the load cut
+    /// point), and different stores must agree on the value rather than merely
+    /// existing.
+    pub(crate) fn reaching_value(&self, load: ValueId) -> Option<ValueId> {
+        let values = self.reaching_values(load)?;
+        (values.len() == 1).then(|| values[0])
+    }
+
+    /// Every value the load can read, when every path reaches at least one
+    /// store and no intervening access can clobber the slot.
+    ///
+    /// A merge may see different stores on different arms. That is not a
+    /// single value and not an interval (two function addresses can be far
+    /// apart), but it is still a finite, known set: the load reads one of them
+    /// at runtime, so evaluating the site once per alternative is an
+    /// over-approximation, never a wrong target. `None` means a path reaches
+    /// the function entry with no store, a clobber sits in between, or the
+    /// walk ran out of budget — the set is unknown and nothing is enumerated.
+    pub(crate) fn reaching_values(&self, load: ValueId) -> Option<Vec<ValueId>> {
+        let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(load) else {
+            return None;
+        };
+        let slot = self.address_space(*ptr);
+        if matches!(slot, AddressSpace::Env { .. }) {
+            return None;
+        }
+        let bits = ty.int_bits()?;
+        let bytes = u64::from(biara_ir::ty_bytes(ty));
+        let block = self.block_of(load)?;
+        // (block, cut): the initial state scans only instructions before the
+        // load. Every predecessor is scanned from its terminator.
+        let mut pending = vec![(block, true)];
+        let mut seen_full: Vec<BlockId> = Vec::new();
+        let mut values: Vec<ValueId> = Vec::new();
+        let mut steps = 0usize;
+        while let Some((b, cut)) = pending.pop() {
+            steps += 1;
+            if steps > SLOT_BLOCKS {
+                return None;
+            }
+            let insts = &self.f.blocks[b.0 as usize].insts;
+            let stop = if cut {
+                insts.iter().position(|&i| i == load)?
+            } else {
+                insts.len()
+            };
+            let mut found = None;
+            for &i in insts[..stop].iter().rev() {
+                match self.f.inst(i) {
+                    Some(Inst::Store {
+                        ty: sty,
+                        value,
+                        ptr: sptr,
+                        ..
+                    }) => match self.store_effect(&slot, bits, bytes, sty, *sptr) {
+                        StoreEffect::Reaching => {
+                            found = Some(*value);
+                            break;
+                        }
+                        StoreEffect::Disjoint => {}
+                        StoreEffect::Clobber => return None,
+                    },
+                    Some(Inst::Call { args, .. }) => {
+                        if !self.call_preserves_slot(i, &slot, bytes, args) {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(value) = found {
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+                continue;
+            }
+            if Some(b) == self.f.entry {
+                return None;
+            }
+            for &p in &self.f.blocks[b.0 as usize].preds {
+                if !seen_full.contains(&p) {
+                    seen_full.push(p);
+                    pending.push((p, false));
+                }
+            }
+        }
+        (!values.is_empty()).then_some(values)
+    }
+
+    /// How a store to `sptr` affects the load's slot.
+    ///
+    /// `bits`/`bytes` describe the load. Only a store of exactly the same
+    /// width can define it; a store of a different bit width may occupy the
+    /// same bytes (`i1` and `i8` are both one byte) but does not carry the
+    /// load's value, so it is a clobber rather than a definition.
+    fn store_effect(
+        &self,
+        slot: &AddressSpace,
+        bits: u32,
+        bytes: u64,
+        store_ty: &Type,
+        sptr: ValueId,
+    ) -> StoreEffect {
+        let store_bytes = u64::from(biara_ir::ty_bytes(store_ty));
+        let same_width = store_ty.int_bits() == Some(bits);
+        // Two addresses in the same space are comparable. CPU state, guest
+        // memory, and builder-local allocas are distinct spaces: `env` never
+        // escapes to guest code, and an `inttoptr` guest address never denotes
+        // a host `alloca` (the separation the existing alloca forwarding
+        // relies on). A store in another space cannot touch this slot.
+        match (*slot, self.address_space(sptr)) {
+            (
+                AddressSpace::Guest {
+                    base: load_base,
+                    off: load_off,
+                },
+                AddressSpace::Guest {
+                    base: store_base,
+                    off: store_off,
+                },
+            ) => {
+                if store_base != load_base {
+                    // Different bases may still be the same byte at runtime.
+                    return StoreEffect::Clobber;
+                }
+                slot_effect(load_off, bytes, store_off, store_bytes, same_width)
+            }
+            (
+                AddressSpace::Local {
+                    root: load_root,
+                    off: load_off,
+                },
+                AddressSpace::Local {
+                    root: store_root,
+                    off: store_off,
+                },
+            ) => {
+                if load_root != store_root {
+                    // Distinct allocations are distinct objects.
+                    return StoreEffect::Disjoint;
+                }
+                slot_effect(load_off as u64, bytes, store_off as u64, store_bytes, same_width)
+            }
+            _ => StoreEffect::Disjoint,
+        }
+    }
+
+    /// Whether `call` leaves the guest `slot` alone, under the caller-supplied
+    /// convention facts. Requires proof; `None` facts never prove anything.
+    fn call_preserves_slot(
+        &self,
+        call: ValueId,
+        slot: &AddressSpace,
+        bytes: u64,
+        args: &[ValueId],
+    ) -> bool {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        let AddressSpace::Guest {
+            base: GuestBase::Value(base),
+            off,
+        } = *slot
+        else {
+            return false;
+        };
+        // The base must be the entry stack pointer, so the slot is in this
+        // function's own frame rather than some other guest address.
+        let Some(entry_sp) = self.entry_home(frame.sp_home) else {
+            return false;
+        };
+        if base != entry_sp {
+            return false;
+        }
+        // The stack pointer at the call, from the CPU-state home the lifter
+        // writes before a call. Unknown means unsure, and unsure is a clobber.
+        let Some(sp_now) = self.home_value_before(call, frame.sp_home) else {
+            return false;
+        };
+        let AddressSpace::Guest {
+            base: GuestBase::Value(sp_base),
+            off: sp_off,
+        } = self.address_space(sp_now)
+        else {
+            return false;
+        };
+        if sp_base != base {
+            return false;
+        }
+        // Frame offsets are small signed deltas; a slot below the stack
+        // pointer at the call is inside the callee's own frame (the stack
+        // grows down), so it is writable by the callee.
+        let (s, k) = (off as i64, sp_off as i64);
+        if s < k {
+            return false;
+        }
+        // Win64 gives the callee the home/argument words above the pushed
+        // return address. A slot overlapping them is writable.
+        if frame.home > 0 {
+            let start = k.wrapping_add(frame.ret_word as i64);
+            if overlaps_span(s, bytes, start, frame.home) {
+                return false;
+            }
+        }
+        // An argument that points into the slot lets the callee write it.
+        for &home in &frame.arg_homes {
+            let Some(v) = self.home_value_before(call, home) else {
+                return false;
+            };
+            if self.points_into(v, slot, bytes) {
+                return false;
+            }
+        }
+        // The call's own value operands can also carry a guest address; the
+        // lifted convention passes `env`, which is not guest memory.
+        for &a in args {
+            if matches!(self.address_space(a), AddressSpace::Env { .. }) {
+                continue;
+            }
+            if self.points_into(a, slot, bytes) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The entry-block value loaded from the CPU-state home `home`.
+    fn entry_home(&self, home: i64) -> Option<ValueId> {
+        let entry = self.f.entry?;
+        let insts = &self.f.blocks[entry.0 as usize].insts;
+        insts.iter().copied().find(|&i| {
+            matches!(
+                self.f.inst(i),
+                Some(Inst::Load { ty, ptr, .. })
+                    if ty.int_bits() == Some(64)
+                        && self.address_space(*ptr) == AddressSpace::Env { off: home }
+            )
+        })
+    }
+
+    /// The value most recently stored to the CPU-state home `home` before
+    /// `at`, in `at`'s own block. A call in between may have rewritten the
+    /// state, and a block boundary is not followed (both are "unsure").
+    fn home_value_before(&self, at: ValueId, home: i64) -> Option<ValueId> {
+        let b = self.block_of(at)?;
+        let insts = &self.f.blocks[b.0 as usize].insts;
+        let pos = insts.iter().position(|&i| i == at)?;
+        for &i in insts[..pos].iter().rev() {
+            match self.f.inst(i) {
+                Some(Inst::Store { ty, value, ptr, .. })
+                    if ty.int_bits() == Some(64)
+                        && self.address_space(*ptr) == AddressSpace::Env { off: home } =>
+                {
+                    return Some(*value);
+                }
+                Some(Inst::Call { .. }) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the address value `v` can be a byte inside `[slot, slot+bytes)`.
+    fn points_into(&self, v: ValueId, slot: &AddressSpace, bytes: u64) -> bool {
+        let AddressSpace::Guest {
+            base: slot_base,
+            off: slot_off,
+        } = *slot
+        else {
+            return false;
+        };
+        match self.address_space(v) {
+            AddressSpace::Env { .. } => false,
+            AddressSpace::Guest {
+                base,
+                off,
+            } => {
+                if base != slot_base {
+                    return true;
+                }
+                let (o, lo) = (off as i64, slot_off as i64);
+                (lo as i128) <= (o as i128) && (o as i128) < lo as i128 + bytes as i128
+            }
+            AddressSpace::Local { .. } => true,
+        }
+    }
+
+    /// The base value an expression is a zero-extended low-bit projection of,
+    /// and how many low bits it keeps.
+    ///
+    /// Only bit-preserving shape is followed: representation casts, `zext`,
+    /// `trunc`, and `and` with a run of low ones. After each step the original
+    /// expression equals `base & (2^bits - 1)` zero-extended to its type, so
+    /// two expressions with the same base are equal in their low `bits` bits.
+    /// `sext` is refused: it copies the sign bit upward, which is not a
+    /// projection of the source's bits.
+    fn peel_bit_source(&self, v: ValueId) -> Option<(ValueId, u32)> {
+        let mut cur = v;
+        let mut bits = self.width_of(v)?;
+        for _ in 0..16 {
+            match self.f.inst(cur) {
+                Some(Inst::Cast { value, .. }) => cur = *value,
+                Some(Inst::Zext { from, value, .. }) => {
+                    bits = bits.min(from.int_bits()?);
+                    cur = *value;
+                }
+                Some(Inst::Trunc { to, value, .. }) => {
+                    bits = bits.min(to.int_bits()?);
+                    cur = *value;
+                }
+                Some(Inst::Sext { .. }) => return None,
+                Some(Inst::Bin {
+                    op: BinOp::And,
+                    ty,
+                    lhs,
+                    rhs,
+                }) => {
+                    let (k, other) = match (self.const_value(*lhs), self.const_value(*rhs)) {
+                        (_, Some(k)) => (k, *lhs),
+                        (Some(k), _) => (k, *rhs),
+                        _ => break,
+                    };
+                    let m = k & biara_ir::analysis::mask(ty.int_bits()?);
+                    // A mask with gaps is not a projection of the low bits.
+                    if m == 0 || m & m.wrapping_add(1) != 0 {
+                        break;
+                    }
+                    bits = bits.min(m.count_ones());
+                    cur = other;
+                }
+                Some(Inst::Load { ty, .. }) => match self.reaching_value(cur) {
+                    Some(stored) => {
+                        // The walk only forwards a store of the load's width,
+                        // so the load is the identity on the bits it reads.
+                        bits = bits.min(ty.int_bits()?);
+                        cur = stored;
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        Some((cur, bits))
+    }
+
+    /// When a comparison operand `side` constrains `value`.
+    ///
+    /// Both must reduce to the same base value with at least `value`'s whole
+    /// width retained, so `value == side mod 2^width(value)`. The comparison
+    /// region may then be narrowed to the query's width. Without the retained
+    /// width check, `and x, 0xff` compared against 7 would wrongly bound all
+    /// of `x`; without the same-base check, unrelated values would share a
+    /// guard.
+    fn guard_equivalent(&self, side: ValueId, value: ValueId) -> Option<u32> {
+        let wv = self.width_of(value)?;
+        let (side_base, side_bits) = self.peel_bit_source(side)?;
+        let (value_base, value_bits) = self.peel_bit_source(value)?;
+        (side_base == value_base && side_bits >= wv && value_bits >= wv).then_some(wv)
     }
 
     fn same_masked_value(&self, left: ValueId, right: ValueId) -> bool {
@@ -236,10 +799,20 @@ impl<'f> EdgeRanges<'f> {
                 | Some(Inst::Sext { value, .. })
                 | Some(Inst::Trunc { value, .. })
                 | Some(Inst::Cast { value, .. }) => v = *value,
-                Some(Inst::Load { ptr, .. }) => match self.relative_store_into(*ptr, v) {
-                    Some(w) => v = w,
-                    None => return v,
-                },
+                Some(Inst::Load { ptr, .. }) => {
+                    // Guest-stack reloads use the same reaching-store analysis
+                    // as the range walk; builder-local allocas keep their
+                    // constant-pointer identity.
+                    let stored = if is_local_slot(self.f, *ptr) {
+                        self.relative_store_into(*ptr, v)
+                    } else {
+                        self.reaching_value(v)
+                    };
+                    match stored {
+                        Some(w) => v = w,
+                        None => return v,
+                    }
+                }
                 Some(Inst::Bin {
                     op: BinOp::Lshr,
                     lhs,
@@ -424,11 +997,18 @@ impl<'f> EdgeRanges<'f> {
         }
         // A spilled register is reloaded from its slot, so the chain that
         // carries the guard ends at a `Load` rather than at the incoming
-        // register. `store_into` already walks back to the store that defined
-        // the slot, which is the value the guard was established on; without
-        // this arm every reloaded length expression stayed a full range.
+        // register. The reaching store is the value the guard was established
+        // on; without this arm every reloaded length expression stayed a full
+        // range. Both the builder's local allocas and guest-stack slots
+        // (`inttoptr(add(sp, k))`, recomputed per access at `-O0`) are
+        // followed; the guest walk only forwards when one store reaches the
+        // load with no intervening clobber.
         if let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(value) {
-            let stored = self.store_into(*ptr, value)?;
+            let stored = if is_local_slot(self.f, *ptr) {
+                self.store_into(*ptr, value)?
+            } else {
+                self.reaching_value(value)?
+            };
             let source = self.expression_range(stored, block, depth - 1, budget)?;
             let mask = biara_ir::analysis::mask(ty.int_bits()?);
             return Some(trunc_range(source, mask, width));
@@ -495,16 +1075,38 @@ impl<'f> EdgeRanges<'f> {
             }
             steps += 1;
             if b != block {
-                if let Some(edge) = self.edge_range(value, b, block) {
-                    cur = match cur.intersect(&edge) {
-                        Some(n) => n,
-                        None => cur,
-                    };
+                // The guard block's own edge into the region that reaches
+                // `block`, not necessarily straight into `block` (a guard can
+                // dominate a merge several blocks later).
+                if let Some(next) = self.edge_child(b, block) {
+                    if let Some(edge) = self.edge_range(value, b, next) {
+                        cur = match cur.intersect(&edge) {
+                            Some(n) => n,
+                            None => cur,
+                        };
+                    }
                 }
             }
             node = self.doms.idom(b);
         }
         cur
+    }
+
+    /// The successor of `from` that every path to `to` must enter.
+    ///
+    /// It is the dominator-tree child on the way to `to`, and it must have
+    /// `from` as its only predecessor. Dominance alone already says every path
+    /// passes it; the single-predecessor check is what proves the edge out of
+    /// `from` is the one that was taken, so the branch outcome held on every
+    /// path rather than on one arm that later rejoins.
+    fn edge_child(&self, from: BlockId, to: BlockId) -> Option<BlockId> {
+        let child = *self
+            .doms
+            .children(from)
+            .iter()
+            .find(|&&c| self.doms.dominates(c, to))?;
+        let preds = &self.f.blocks[child.0 as usize].preds;
+        (preds.len() == 1 && preds.contains(&from)).then_some(child)
     }
 
     /// The range of `value` implied by taking the edge `from -> to`.
@@ -655,6 +1257,14 @@ impl<'f> EdgeRanges<'f> {
                     if side == value || self.same_masked_value(side, value) {
                         return Some(region.trunc(width));
                     }
+                    // A comparison on a zero-extended/masked form of the same
+                    // quantity bounds the narrower value. The region is
+                    // projected to the query's width with `trunc_range`, which
+                    // declines (full width) when the endpoints fall in
+                    // different blocks rather than guessing.
+                    if let Some(wv) = self.guard_equivalent(side, value) {
+                        return Some(trunc_range(region, biara_ir::analysis::mask(wv), wv));
+                    }
                     // `and(X, Want)` against a dominating `and(X, Have)`.
                     if let (Some(Inst::Bin { op: BinOp::And, lhs: a0, rhs: a1, .. }), Some(Inst::Bin { op: BinOp::And, lhs: b0, rhs: b1, .. })) =
                         (self.f.inst(value), self.f.inst(side))
@@ -740,6 +1350,50 @@ impl<'f> EdgeRanges<'f> {
     fn dominates(&self, a: BlockId, b: BlockId) -> bool {
         self.doms.dominates(a, b)
     }
+}
+
+/// Whether `v` is a builder-local slot: an `alloca` or a constant-offset
+/// `gep` into one.
+pub(crate) fn is_local_slot(f: &Function, v: ValueId) -> bool {
+    match f.inst(v) {
+        Some(Inst::Alloca { .. }) => true,
+        Some(Inst::Gep { base, .. }) => is_local_slot(f, *base),
+        _ => false,
+    }
+}
+
+/// What a store at the same address does to a load's slot.
+fn slot_effect(
+    load_off: u64,
+    bytes: u64,
+    store_off: u64,
+    store_bytes: u64,
+    same_width: bool,
+) -> StoreEffect {
+    if !ranges_overlap(load_off, bytes, store_off, store_bytes) {
+        return StoreEffect::Disjoint;
+    }
+    if same_width && store_off == load_off && store_bytes == bytes {
+        StoreEffect::Reaching
+    } else {
+        // A partial overwrite leaves part of the load's bytes from elsewhere;
+        // a different-width store does not carry the load's value.
+        StoreEffect::Clobber
+    }
+}
+
+/// Whether the byte ranges `[a, a+a_bytes)` and `[b, b+b_bytes)` intersect.
+/// Offsets are signed frame deltas, so compare in `i128` after sign extension.
+fn ranges_overlap(a: u64, a_bytes: u64, b: u64, b_bytes: u64) -> bool {
+    let (a, b) = (a as i64 as i128, b as i64 as i128);
+    a < b + b_bytes as i128 && b < a + a_bytes as i128
+}
+
+/// Whether the byte range `[off, off+bytes)` intersects `[start, start+len)`.
+fn overlaps_span(off: i64, bytes: u64, start: i64, len: u64) -> bool {
+    let (a0, a1) = (off as i128, off as i128 + bytes as i128);
+    let (b0, b1) = (start as i128, start as i128 + len as i128);
+    a0 < b1 && b0 < a1
 }
 
 /// Bound `X & k` for a constant low-bit mask `k`.

@@ -484,9 +484,14 @@ fn exit_kind(st: &State, regs: &Regs, end: u64) -> ExitKind {
         Sym::Const(t) => ExitKind::Jump(t),
         _ if linked => ExitKind::IndirectCall { ret: end, slot },
         _ if returns => ExitKind::Return,
-        Sym::Load(_, o) => ExitKind::PointerTailCall {
+        // A target read from a frame/stack slot (`jmp *[rbp-0x20]`, a
+        // spilled function pointer) is a computed-index candidate: the
+        // resolver may enumerate the table it was loaded from. It is not the
+        // object/vtable shape below. If no table is proven, dispatch
+        // classification is retained through `finish_dispatch_exits`.
+        Sym::Load(_, _) => ExitKind::IndirectJump {
             slot: None,
-            offset: Some(o),
+            dispatch: Some(DispatchKind::ComputedIndex),
         },
         // A constant memory slot can be an import/GOT entry, whose
         // noreturn semantics the CFG handles on `IndirectJump`. Leave it

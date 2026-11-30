@@ -9,7 +9,6 @@ use common::{linker, recover_program, tmp};
 use std::{collections::BTreeSet, fs, process::Command};
 
 #[test]
-#[ignore = "known range/guest-stack analysis gap after the LLVM removal; tracked in https://github.com/freegamerskids/biara/issues/15"]
 fn callback_returns_and_readonly_tables() {
     for arch in ["x86_64", "aarch64"] {
         for opt in [0, 2] {
@@ -155,7 +154,7 @@ __attribute__((noreturn,used)) void _start(void) {
                 BTreeSet::from([address("increment"), address("decrement")]),
                 "{arch} O{opt}: upper-bit conditions cannot discard a feasible low-bit index"
             );
-            assert!(projected.complete);
+            assert!(projected.complete, "{arch} O{opt}: projected incomplete");
             let grown = &cfg.indirect_calls[&indirect_site("growing")];
             assert_eq!(
                 grown.targets,

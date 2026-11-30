@@ -67,6 +67,7 @@ pub(crate) fn find(
     machine: &TargetMachine,
     read: Reader,
     max_entries: u64,
+    frame: Option<&crate::ranges::FrameFacts>,
 ) -> Result<BTreeMap<u64, SiteResolution>, Error> {
     crate::memory::simplify_targets(module, machine)?;
     let mut out: BTreeMap<u64, SiteResolution> = BTreeMap::new();
@@ -84,7 +85,7 @@ pub(crate) fn find(
         }
     });
     for (_, f) in each {
-        for (site, res) in crate::indirect::indirect_targets(&f, &reader, max_entries) {
+        for (site, res) in crate::indirect::indirect_targets_with(&f, &reader, max_entries, frame) {
             let entry = out.entry(site).or_default();
             entry.targets.extend(res.targets);
             entry.complete &= res.complete;
@@ -124,12 +125,46 @@ pub fn analyze_resolution(
         }),
         false,
     )?;
-    let targets = find(&module, machine, read, max_entries)?;
+    let frame = frame_facts(cfg, info);
+    let targets = find(&module, machine, read, max_entries, frame.as_ref())?;
     let mut calls = CallSites::for_resolution(machine, info, cfg)?;
     calls.collect(&module);
     Ok(ResolutionArtifact {
         targets,
         calls: calls.into_facts(),
+    })
+}
+
+/// Calling-convention facts needed to prove that a stack slot survives a call.
+/// A function lifted on its own carries no ABI information, so the resolver
+/// passes these in from the recovered image.
+fn frame_facts(cfg: &Cfg, info: &biara_tcg::ContextInfo) -> Option<crate::ranges::FrameFacts> {
+    let spec = cfg.spec(&info.arch).ok()?;
+    let sp = info
+        .globals
+        .iter()
+        .find(|g| g.name.as_deref() == Some(spec.sp))?;
+    let ret_word = match spec.ret {
+        biara_cfg::ReturnConvention::Stack { word } => u64::from(word),
+        _ => 0,
+    };
+    let arg_homes = spec
+        .unknown_call
+        .args
+        .iter()
+        .filter_map(|name| {
+            let i = info
+                .globals
+                .iter()
+                .position(|g| g.name.as_deref() == Some(*name))?;
+            Some(info.globals[i].mem_offset)
+        })
+        .collect();
+    Some(crate::ranges::FrameFacts {
+        sp_home: sp.mem_offset,
+        home: spec.unknown_call.home,
+        ret_word,
+        arg_homes,
     })
 }
 

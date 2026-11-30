@@ -264,11 +264,12 @@ fn unknown_helpers_sync_only_state_the_function_uses() {
     assert_eq!(body.matches("helper_rdtsc(BIARA_ENV)").count(), 2, "{body}");
     // The CPU state is the only copy of what the function never names.
     assert!(!body.contains("_base") && !body.contains("bnd"), "{body}");
-    // The flags survive both helpers without going through the CPU state. The
-    // `setl` result is computed once into a local whose address is never taken,
-    // so a store through the guest pointer `arg2` cannot reach it and nothing
-    // has to be spilled and reloaded around the helpers.
-    assert!(!body.contains("biara_cpu"), "{body}");
+    // Only what the helpers really touch reaches the CPU state, and it is named:
+    // `rdtsc` leaves its result in `rax`. The `setl` flags are computed once
+    // into a local whose address is never taken, so the store through the guest
+    // pointer `arg2` cannot reach them and nothing is spilled and reloaded.
+    assert_eq!(body.matches("biara_cpu.rax").count(), 2, "{body}");
+    assert_eq!(body.matches("biara_cpu.cc_dst").count(), 0, "{body}");
     assert_eq!(body.matches("value1 = ").count(), 1, "{body}");
     assert!(body.contains("(uint8_t)value1"), "{body}");
     // Where paths join, what each path reloaded is not the CPU state to LLVM.

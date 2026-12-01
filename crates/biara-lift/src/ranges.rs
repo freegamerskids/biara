@@ -70,6 +70,43 @@ enum GuestBase {
     Value(ValueId),
 }
 
+/// Everything a load may read bit 0 from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitFact {
+    /// A known bit.
+    Const(bool),
+    /// Bit 0 is the result of `cmp`, XOR `inverted`.
+    Cmp(ValueId, bool),
+    /// Not provable.
+    Unknown,
+}
+
+/// One instruction that may write memory, kept once for reload-equivalence.
+#[derive(Clone, Debug)]
+enum SlotWrite {
+    Store {
+        block: BlockId,
+        pos: usize,
+        ty: Type,
+        ptr: ValueId,
+    },
+    Call {
+        block: BlockId,
+        pos: usize,
+        call: ValueId,
+    },
+}
+
+impl SlotWrite {
+    fn at(&self) -> (BlockId, usize) {
+        match *self {
+            SlotWrite::Store { block, pos, .. } | SlotWrite::Call { block, pos, .. } => {
+                (block, pos)
+            }
+        }
+    }
+}
+
 /// What a store does to a load's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreEffect {
@@ -89,6 +126,8 @@ pub struct EdgeRanges<'f> {
     single_pred: Vec<Option<BlockId>>,
     /// Caller-supplied convention facts, when the caller has them.
     frame: Option<FrameFacts>,
+    /// Stores and calls, for proving that two reloads read one value.
+    writes: Vec<SlotWrite>,
 }
 
 impl<'f> EdgeRanges<'f> {
@@ -115,12 +154,40 @@ impl<'f> EdgeRanges<'f> {
                 }
             }
         }
-        Self {
+        let mut this = Self {
             f,
             doms,
             single_pred,
             frame,
+            writes: Vec::new(),
+        };
+        this.writes = this.build_writes();
+        this
+    }
+
+    /// Every store and call, with the facts the reload-equivalence check needs.
+    fn build_writes(&self) -> Vec<SlotWrite> {
+        let mut writes = Vec::new();
+        for (index, block) in self.f.blocks.iter().enumerate() {
+            let block_id = BlockId(index as u32);
+            for (pos, &inst) in block.insts.iter().enumerate() {
+                match self.f.inst(inst) {
+                    Some(Inst::Store { ty, ptr, .. }) => writes.push(SlotWrite::Store {
+                        block: block_id,
+                        pos,
+                        ty: ty.clone(),
+                        ptr: *ptr,
+                    }),
+                    Some(Inst::Call { .. }) => writes.push(SlotWrite::Call {
+                        block: block_id,
+                        pos,
+                        call: inst,
+                    }),
+                    _ => {}
+                }
+            }
         }
+        writes
     }
 
     /// A range for `value` from a dominating `if` guard, walking the
@@ -360,6 +427,23 @@ impl<'f> EdgeRanges<'f> {
     /// the function entry with no store, a clobber sits in between, or the
     /// walk ran out of budget — the set is unknown and nothing is enumerated.
     pub(crate) fn reaching_values(&self, load: ValueId) -> Option<Vec<ValueId>> {
+        let mut values: Vec<ValueId> = Vec::new();
+        for (value, _) in self.reaching_origins(load)? {
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
+        Some(values)
+    }
+
+    /// The reaching stores for a load, as `(stored value, store block)`.
+    ///
+    /// Each candidate's range must be evaluated **at its store block**: a
+    /// guard on the edge that enters the store bounds the value that was
+    /// written, even when that edge does not dominate the load's block (a
+    /// loop body). The store block is also where the value is captured, so a
+    /// later redefinition of the same SSA value cannot move the fact.
+    fn reaching_origins(&self, load: ValueId) -> Option<Vec<(ValueId, BlockId)>> {
         let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(load) else {
             return None;
         };
@@ -374,7 +458,7 @@ impl<'f> EdgeRanges<'f> {
         // load. Every predecessor is scanned from its terminator.
         let mut pending = vec![(block, true)];
         let mut seen_full: Vec<BlockId> = Vec::new();
-        let mut values: Vec<ValueId> = Vec::new();
+        let mut values: Vec<(ValueId, BlockId)> = Vec::new();
         let mut steps = 0usize;
         while let Some((b, cut)) = pending.pop() {
             steps += 1;
@@ -412,8 +496,8 @@ impl<'f> EdgeRanges<'f> {
                 }
             }
             if let Some(value) = found {
-                if !values.contains(&value) {
-                    values.push(value);
+                if !values.contains(&(value, b)) {
+                    values.push((value, b));
                 }
                 continue;
             }
@@ -637,7 +721,7 @@ impl<'f> EdgeRanges<'f> {
     /// two expressions with the same base are equal in their low `bits` bits.
     /// `sext` is refused: it copies the sign bit upward, which is not a
     /// projection of the source's bits.
-    fn peel_bit_source(&self, v: ValueId) -> Option<(ValueId, u32)> {
+    fn peel_bit_source(&self, v: ValueId, follow_loads: bool) -> Option<(ValueId, u32)> {
         let mut cur = v;
         let mut bits = self.width_of(v)?;
         for _ in 0..16 {
@@ -671,7 +755,7 @@ impl<'f> EdgeRanges<'f> {
                     bits = bits.min(m.count_ones());
                     cur = other;
                 }
-                Some(Inst::Load { ty, .. }) => match self.reaching_value(cur) {
+                Some(Inst::Load { ty, .. }) if follow_loads => match self.reaching_value(cur) {
                     Some(stored) => {
                         // The walk only forwards a store of the load's width,
                         // so the load is the identity on the bits it reads.
@@ -686,6 +770,22 @@ impl<'f> EdgeRanges<'f> {
         Some((cur, bits))
     }
 
+    /// Whether two expressions are the same bit pattern: same zero-extended
+    /// low-bit projection of the same base. Used to fold `x - x` and `x ^ x`,
+    /// which is how a "computed" arm length of `n - n` and `n - n + 64`
+    /// becomes 0 and 64 again after spilling and reloading `n`.
+    fn same_bits(&self, a: ValueId, b: ValueId) -> bool {
+        match (
+            self.peel_bit_source(a, true),
+            self.peel_bit_source(b, true),
+        ) {
+            (Some((base_a, bits_a)), Some((base_b, bits_b))) => {
+                base_a == base_b && bits_a == bits_b
+            }
+            _ => false,
+        }
+    }
+
     /// When a comparison operand `side` constrains `value`.
     ///
     /// Both must reduce to the same base value with at least `value`'s whole
@@ -696,9 +796,491 @@ impl<'f> EdgeRanges<'f> {
     /// guard.
     fn guard_equivalent(&self, side: ValueId, value: ValueId) -> Option<u32> {
         let wv = self.width_of(value)?;
-        let (side_base, side_bits) = self.peel_bit_source(side)?;
-        let (value_base, value_bits) = self.peel_bit_source(value)?;
-        (side_base == value_base && side_bits >= wv && value_bits >= wv).then_some(wv)
+        // Two shapes both count:
+        // - keep reloads as loads and prove the slots agree (`same_reload`);
+        // - follow a unique reaching store and compare the stored values.
+        // The second is what relates a guard on a reloaded counter to an
+        // expression computed from a later reload of the same slot.
+        let check = |side_base: ValueId,
+                     side_bits: u32,
+                     value_base: ValueId,
+                     value_bits: u32| {
+            (side_base == value_base || self.same_reload(side_base, value_base))
+                && side_bits >= wv
+                && value_bits >= wv
+        };
+        let nofollow = match (
+            self.peel_bit_source(side, false),
+            self.peel_bit_source(value, false),
+        ) {
+            (Some((sb, sbits)), Some((vb, vbits))) => check(sb, sbits, vb, vbits),
+            _ => false,
+        };
+        let follow = match (
+            self.peel_bit_source(side, true),
+            self.peel_bit_source(value, true),
+        ) {
+            (Some((sb, sbits)), Some((vb, vbits))) => check(sb, sbits, vb, vbits),
+            _ => false,
+        };
+        (nofollow || follow).then_some(wv)
+    }
+
+    /// Whether `v` is provably 0 or 1, so "non-zero" is exactly its low bit.
+    fn is_boolean(&self, v: ValueId, depth: u32) -> bool {
+        if depth == 0 || !self.in_arena(v) {
+            return false;
+        }
+        match self.f.value(v) {
+            Value::Const(Constant::Zero) => true,
+            Value::Const(c) => c.as_u128().is_some_and(|k| k <= 1),
+            Value::Param { .. } => false,
+            Value::Inst(inst) => match inst {
+                // An integer comparison always produces `i1`; `ty` is the
+                // operand type.
+                Inst::Icmp { .. } => true,
+                Inst::Zext { from, value, .. } => {
+                    from.int_bits() == Some(1) || self.is_boolean(*value, depth - 1)
+                }
+                Inst::Trunc { to, value, .. } => {
+                    to.int_bits() == Some(1) || self.is_boolean(*value, depth - 1)
+                }
+                Inst::Cast { value, .. } | Inst::Freeze { value, .. } => {
+                    self.is_boolean(*value, depth - 1)
+                }
+                Inst::Bin {
+                    op: BinOp::And,
+                    ty,
+                    lhs,
+                    rhs,
+                } => {
+                    let (k, other) = match (self.const_value(*lhs), self.const_value(*rhs)) {
+                        (_, Some(k)) => (k, *lhs),
+                        (Some(k), _) => (k, *rhs),
+                        _ => {
+                            return self.is_boolean(*lhs, depth - 1)
+                                && self.is_boolean(*rhs, depth - 1)
+                        }
+                    };
+                    let k = k & biara_ir::analysis::mask(ty.int_bits().unwrap_or(1));
+                    k == 1 || (k & 1 == 1 && self.is_boolean(other, depth - 1))
+                }
+                Inst::Bin {
+                    op: BinOp::Or | BinOp::Xor,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    self.is_boolean(*lhs, depth - 1) && self.is_boolean(*rhs, depth - 1)
+                }
+                Inst::Bin {
+                    op: BinOp::Shl | BinOp::Lshr | BinOp::Ashr,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    self.const_value(*rhs) == Some(0) && self.is_boolean(*lhs, depth - 1)
+                }
+                Inst::Un { op: biara_ir::UnOp::Not, ty, .. } => ty.int_bits() == Some(1),
+                Inst::Phi { incoming, .. } => incoming
+                    .iter()
+                    .all(|(value, _)| self.is_boolean(*value, depth - 1)),
+                Inst::Select { yes, no, .. } => {
+                    self.is_boolean(*yes, depth - 1) && self.is_boolean(*no, depth - 1)
+                }
+                Inst::Load { .. } => self.reaching_values(v).is_some_and(|values| {
+                    !values.is_empty()
+                        && values
+                            .iter()
+                            .all(|&stored| self.is_boolean(stored, depth - 1))
+                }),
+                _ => false,
+            },
+        }
+    }
+
+    /// Every bit-0 value a boolean expression can take.
+    ///
+    /// A set, not one fact: a merge or a reload with several reaching stores
+    /// contributes one alternative per path. `Const(false)` and
+    /// `Const(true)` alternatives are concrete; an `Unknown` alternative
+    /// means the bit is not proven and, if it survives the branch filter,
+    /// blocks every conclusion.
+    fn bit_origins(
+        &self,
+        v: ValueId,
+        depth: u32,
+        budget: &mut u32,
+        seen: &mut Vec<ValueId>,
+    ) -> Vec<BitFact> {
+        if depth == 0 || *budget == 0 || !self.in_arena(v) || seen.contains(&v) {
+            return vec![BitFact::Unknown];
+        }
+        *budget -= 1;
+        match self.f.value(v) {
+            Value::Const(Constant::Zero) => vec![BitFact::Const(false)],
+            Value::Const(c) => match c.as_u128() {
+                Some(k) => vec![BitFact::Const(k & 1 != 0)],
+                None => vec![BitFact::Unknown],
+            },
+            Value::Param { .. } => vec![BitFact::Unknown],
+            Value::Inst(inst) => match inst {
+                Inst::Icmp { .. } => vec![BitFact::Cmp(v, false)],
+                Inst::Trunc { value, .. }
+                | Inst::Zext { value, .. }
+                | Inst::Sext { value, .. }
+                | Inst::Cast { value, .. }
+                | Inst::Freeze { value, .. } => self.bit_origins(*value, depth - 1, budget, seen),
+                Inst::Un { op: biara_ir::UnOp::Neg, value, .. } => {
+                    // Two's-complement negation preserves the low bit.
+                    self.bit_origins(*value, depth - 1, budget, seen)
+                }
+                Inst::Un { op: biara_ir::UnOp::Not, value, .. } => self
+                    .bit_origins(*value, depth - 1, budget, seen)
+                    .into_iter()
+                    .map(invert_fact)
+                    .collect(),
+                Inst::Bin {
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                } => {
+                    let constant = self.const_value(*rhs);
+                    match (op, constant) {
+                        (BinOp::And, Some(k)) => {
+                            if k & 1 == 0 {
+                                vec![BitFact::Const(false)]
+                            } else {
+                                self.bit_origins(*lhs, depth - 1, budget, seen)
+                            }
+                        }
+                        (BinOp::Or, Some(k)) => {
+                            if k & 1 == 1 {
+                                vec![BitFact::Const(true)]
+                            } else {
+                                self.bit_origins(*lhs, depth - 1, budget, seen)
+                            }
+                        }
+                        (BinOp::Xor, Some(k)) => {
+                            let out = self.bit_origins(*lhs, depth - 1, budget, seen);
+                            if k & 1 == 1 {
+                                out.into_iter().map(invert_fact).collect()
+                            } else {
+                                out
+                            }
+                        }
+                        (BinOp::Shl, Some(k)) => {
+                            if k == 0 {
+                                self.bit_origins(*lhs, depth - 1, budget, seen)
+                            } else {
+                                vec![BitFact::Const(false)]
+                            }
+                        }
+                        (BinOp::Lshr | BinOp::Ashr, Some(0)) => {
+                            self.bit_origins(*lhs, depth - 1, budget, seen)
+                        }
+                        (BinOp::Lshr | BinOp::Ashr, Some(_)) => vec![BitFact::Unknown],
+                        _ if ty.int_bits().is_some() => {
+                            let left = self.bit_origins(*lhs, depth - 1, budget, seen);
+                            let right = self.bit_origins(*rhs, depth - 1, budget, seen);
+                            let combine: fn(BitFact, BitFact) -> BitFact = match op {
+                                BinOp::And | BinOp::Mul => and_fact,
+                                BinOp::Or => or_fact,
+                                BinOp::Xor | BinOp::Add | BinOp::Sub => xor_fact,
+                                _ => return vec![BitFact::Unknown],
+                            };
+                            combine_facts(&left, &right, combine)
+                        }
+                        _ => vec![BitFact::Unknown],
+                    }
+                }
+                Inst::Load { .. } => {
+                    let Some(values) = self.reaching_values(v) else {
+                        return vec![BitFact::Unknown];
+                    };
+                    seen.push(v);
+                    let mut out = Vec::new();
+                    for stored in values {
+                        for fact in self.bit_origins(stored, depth - 1, budget, seen) {
+                            push_fact(&mut out, fact);
+                        }
+                    }
+                    seen.pop();
+                    if out.is_empty() {
+                        out.push(BitFact::Unknown);
+                    }
+                    out
+                }
+                Inst::Phi { incoming, .. } => {
+                    seen.push(v);
+                    let mut out = Vec::new();
+                    for (arm, _) in incoming {
+                        for fact in self.bit_origins(*arm, depth - 1, budget, seen) {
+                            push_fact(&mut out, fact);
+                        }
+                    }
+                    seen.pop();
+                    if out.is_empty() {
+                        out.push(BitFact::Unknown);
+                    }
+                    out
+                }
+                Inst::Select { yes, no, .. } => {
+                    let mut out = Vec::new();
+                    for fact in self
+                        .bit_origins(*yes, depth - 1, budget, seen)
+                        .into_iter()
+                        .chain(self.bit_origins(*no, depth - 1, budget, seen))
+                    {
+                        push_fact(&mut out, fact);
+                    }
+                    out
+                }
+                _ => vec![BitFact::Unknown],
+            },
+        }
+    }
+
+    /// A range for `value` from a branch on the truth of a synthesized flag.
+    ///
+    /// `flag` must be provably boolean. Its bit-0 alternatives are filtered by
+    /// the branch outcome: a constant alternative contradicting the outcome
+    /// cannot be the reached path. The fact is returned only when every
+    /// surviving alternative is the same comparison, so the bit provably
+    /// equals that comparison on every path that reaches the edge. An
+    /// `Unknown` or constant alternative, or two different comparisons, leave
+    /// the walk without a fact rather than pick one arm.
+    fn flag_bit_range(
+        &self,
+        value: ValueId,
+        flag: ValueId,
+        desired: bool,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<ConstantRange> {
+        if depth == 0 || *budget == 0 || !self.is_boolean(flag, 10) {
+            return None;
+        }
+        let mut facts = Vec::new();
+        for fact in self.bit_origins(flag, 10, budget, &mut Vec::new()) {
+            match fact {
+                BitFact::Const(bit) if bit != desired => continue,
+                fact => push_fact(&mut facts, fact),
+            }
+        }
+        let mut chosen: Option<(ValueId, bool)> = None;
+        for fact in facts {
+            let BitFact::Cmp(cmp, inverted) = fact else {
+                return None;
+            };
+            match chosen {
+                None => chosen = Some((cmp, inverted)),
+                Some((seen, seen_inverted)) if seen == cmp && seen_inverted == inverted => {}
+                Some(_) => return None,
+            }
+        }
+        let (cmp, inverted) = chosen?;
+        let out = self.condition_range_inner(
+            value,
+            cmp,
+            desired ^ inverted,
+            depth / 2,
+            budget,
+            true,
+        );
+        out
+    }
+
+    /// Whether two loads from one slot provably read the same value: the first
+    /// dominates the second, and no store or call that may write the slot can
+    /// run between them. A store before the first load or after the second
+    /// (including after the second in its own block) is not between.
+    fn same_reload(&self, a: ValueId, b: ValueId) -> bool {
+        let (Some(Inst::Load { ty: ta, ptr: pa, .. }), Some(Inst::Load { ty: tb, ptr: pb, .. })) =
+            (self.f.inst(a), self.f.inst(b))
+        else {
+            return false;
+        };
+        if ta != tb {
+            return false;
+        }
+        let slot = self.address_space(*pa);
+        if slot != self.address_space(*pb) || matches!(slot, AddressSpace::Env { .. }) {
+            return false;
+        }
+        let (Some(ba), Some(bb)) = (self.block_of(a), self.block_of(b)) else {
+            return false;
+        };
+        if !self.doms.dominates(ba, bb) {
+            return false;
+        }
+        let bits = ta.int_bits().unwrap_or(0);
+        let bytes = u64::from(biara_ir::ty_bytes(ta));
+        let position = |block: BlockId, value: ValueId| {
+            self.f.blocks[block.0 as usize]
+                .insts
+                .iter()
+                .position(|&i| i == value)
+        };
+        let (Some(a_pos), Some(b_pos)) = (position(ba, a), position(bb, b)) else {
+            return false;
+        };
+        for write in &self.writes {
+            let may_write = match write {
+                SlotWrite::Store { ty, ptr, .. } => matches!(
+                    self.store_effect(&slot, bits, bytes, ty, *ptr),
+                    StoreEffect::Reaching | StoreEffect::Clobber
+                ),
+                SlotWrite::Call { call, .. } => match self.f.inst(*call) {
+                    Some(Inst::Call { args, .. }) => {
+                        !self.call_preserves_slot(*call, &slot, bytes, args)
+                    }
+                    // A call whose operands are unreadable is a write.
+                    _ => true,
+                },
+            };
+            if !may_write {
+                continue;
+            }
+            let (block, pos) = write.at();
+            // A write `a` cannot reach never follows `a`, and one that cannot
+            // reach `b` never precedes `b`; either way it cannot sit between.
+            if !self.reaches_block(ba, block) || !self.reaches_block(block, bb) {
+                continue;
+            }
+            let before = if block == ba {
+                pos < a_pos
+            } else {
+                self.doms.dominates(block, ba)
+            };
+            let after = if block == bb {
+                pos > b_pos
+            } else {
+                self.doms.dominates(bb, block)
+            };
+            if !before && !after {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `to` is reachable from `from` (counting equality).
+    fn reaches_block(&self, from: BlockId, to: BlockId) -> bool {
+        if from == to {
+            return true;
+        }
+        let mut seen = vec![false; self.f.blocks.len()];
+        let mut stack = vec![from];
+        seen[from.0 as usize] = true;
+        while let Some(b) = stack.pop() {
+            let Some(term) = self.f.blocks[b.0 as usize].term.as_ref() else {
+                continue;
+            };
+            for succ in biara_ir::successor_blocks(term) {
+                if succ == to {
+                    return true;
+                }
+                if !seen[succ.0 as usize] {
+                    seen[succ.0 as usize] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+        false
+    }
+
+    /// Equate a comparison's reload with the queried reload when they are
+    /// loads of the same slot with no may-write between them. Only the
+    /// caller's `path_fact` justifies this without dominance (see
+    /// [`Self::condition_range_inner`]); this helper checks the alias and
+    /// ordering part, not availability.
+    fn same_slot_equivalent(&self, side: ValueId, value: ValueId) -> Option<u32> {
+        let wv = self.width_of(value)?;
+        let (side_base, side_bits) = self.peel_bit_source(side, false)?;
+        let (value_base, value_bits) = self.peel_bit_source(value, false)?;
+        if side_bits < wv || value_bits < wv {
+            return None;
+        }
+        self.same_slot_no_store_between(side_base, value_base)
+            .then_some(wv)
+    }
+
+    /// Two loads of one guest slot with no may-write to that slot between
+    /// them, in program order. A block that neither dominates nor is
+    /// dominated is allowed only because the caller has a path fact pinning
+    /// the comparison's arm; a write that is neither before `a` nor after
+    /// `b` on every path rejects the pair.
+    fn same_slot_no_store_between(&self, a: ValueId, b: ValueId) -> bool {
+        let (Some(Inst::Load { ty: ta, ptr: pa, .. }), Some(Inst::Load { ty: tb, ptr: pb, .. })) =
+            (self.f.inst(a), self.f.inst(b))
+        else {
+            return false;
+        };
+        if a == b || ta != tb {
+            return false;
+        }
+        let slot = self.address_space(*pa);
+        if slot != self.address_space(*pb) || matches!(slot, AddressSpace::Env { .. }) {
+            return false;
+        }
+        let (Some(ba), Some(bb)) = (self.block_of(a), self.block_of(b)) else {
+            return false;
+        };
+        // `b` must not precede `a`.
+        if ba != bb && self.doms.dominates(bb, ba) {
+            return false;
+        }
+        let position = |block: BlockId, value: ValueId| {
+            self.f.blocks[block.0 as usize]
+                .insts
+                .iter()
+                .position(|&i| i == value)
+        };
+        let (Some(a_pos), Some(b_pos)) = (position(ba, a), position(bb, b)) else {
+            return false;
+        };
+        if ba == bb && a_pos >= b_pos {
+            return false;
+        }
+        let bits = ta.int_bits().unwrap_or(0);
+        let bytes = u64::from(biara_ir::ty_bytes(ta));
+        for write in &self.writes {
+            let may_write = match write {
+                SlotWrite::Store { ty, ptr, .. } => matches!(
+                    self.store_effect(&slot, bits, bytes, ty, *ptr),
+                    StoreEffect::Reaching | StoreEffect::Clobber
+                ),
+                SlotWrite::Call { call, .. } => match self.f.inst(*call) {
+                    Some(Inst::Call { args, .. }) => {
+                        !self.call_preserves_slot(*call, &slot, bytes, args)
+                    }
+                    _ => true,
+                },
+            };
+            if !may_write {
+                continue;
+            }
+            let (block, pos) = write.at();
+            if !self.reaches_block(ba, block) || !self.reaches_block(block, bb) {
+                continue;
+            }
+            let before = if block == ba {
+                pos < a_pos
+            } else {
+                self.doms.dominates(block, ba)
+            };
+            let after = if block == bb {
+                pos > b_pos
+            } else {
+                self.doms.dominates(bb, block)
+            };
+            if !before && !after {
+                return false;
+            }
+        }
+        true
     }
 
     fn same_masked_value(&self, left: ValueId, right: ValueId) -> bool {
@@ -1004,18 +1586,48 @@ impl<'f> EdgeRanges<'f> {
         // followed; the guest walk only forwards when one store reaches the
         // load with no intervening clobber.
         if let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(value) {
-            let stored = if is_local_slot(self.f, *ptr) {
-                self.store_into(*ptr, value)?
-            } else {
-                self.reaching_value(value)?
-            };
-            let source = self.expression_range(stored, block, depth - 1, budget)?;
             let mask = biara_ir::analysis::mask(ty.int_bits()?);
-            return Some(trunc_range(source, mask, width));
+            if is_local_slot(self.f, *ptr) {
+                let stored = self.store_into(*ptr, value)?;
+                let source = self.expression_range(stored, block, depth - 1, budget)?;
+                return Some(trunc_range(source, mask, width));
+            }
+            // Guest-stack reloads may reach different stores on different
+            // arms. Their ranges hull: every execution reads one of them, so
+            // a contiguous interval covering all is sound; an arm that
+            // reaches the entry with no store (or a clobber) leaves the load
+            // unbounded, which `reaching_values` reports as `None`.
+            // An unresolvable guest load (a clobber, or a CPU-state home read
+            // through `env`) is still an unknown of its own type; report the
+            // full width so an enclosing mask can bound the result instead of
+            // throwing away the whole expression.
+            let origins = match self.reaching_origins(value) {
+                Some(origins) => origins,
+                None => return Some(ConstantRange::full(width)),
+            };
+            let mut hull: Option<ConstantRange> = None;
+            for (stored, store_block) in origins {
+                // Evaluate each alternative where it was written: a guard on
+                // the edge into the store bounds the captured value even when
+                // that edge does not dominate the load (a loop body).
+                let source = self.expression_range(stored, store_block, depth - 1, budget)?;
+                let source = trunc_range(source, mask, width);
+                hull = Some(match hull {
+                    None => source,
+                    Some(prev) => hull_range(prev, source),
+                });
+            }
+            return hull;
         }
         let Some(Inst::Bin { op, lhs, rhs, .. }) = self.f.inst(value) else {
             return None;
         };
+        // `x - x` and `x ^ x` are zero even when `x` itself has no bound. Two
+        // reloads of the same spill are the same bit pattern; without this a
+        // length written as `n - n` on one arm stayed full instead of 0.
+        if matches!(op, BinOp::Sub | BinOp::Xor) && self.same_bits(*lhs, *rhs) {
+            return Some(ConstantRange::single(0, width));
+        }
         let lhs = self.expression_range(*lhs, block, depth - 1, budget)?;
         let rhs = self.expression_range(*rhs, block, depth - 1, budget)?;
         if lhs.width != width || rhs.width != width {
@@ -1175,6 +1787,24 @@ impl<'f> EdgeRanges<'f> {
         depth: u32,
         budget: &mut u32,
     ) -> Option<ConstantRange> {
+        self.condition_range_inner(value, cond, taken, depth, budget, false)
+    }
+
+    /// As [`Self::condition_range`], with `path_fact` set when the caller
+    /// already proved that this comparison executed on the taken path (the
+    /// flag-bit derivation in [`Self::flag_bit_range`]). Only then may a
+    /// reload of the comparison's slot be equated with the compared reload
+    /// without ordinary dominance, because the flag byte proves which arm
+    /// produced the tested bit.
+    fn condition_range_inner(
+        &self,
+        value: ValueId,
+        cond: ValueId,
+        taken: bool,
+        depth: u32,
+        budget: &mut u32,
+        path_fact: bool,
+    ) -> Option<ConstantRange> {
         if depth == 0 || *budget == 0 {
             return None;
         }
@@ -1194,7 +1824,7 @@ impl<'f> EdgeRanges<'f> {
             Some(Inst::Zext { value: inner, .. })
             | Some(Inst::Sext { value: inner, .. })
             | Some(Inst::Trunc { value: inner, .. }) => {
-                self.condition_range(value, *inner, taken, depth / 2, budget)
+                self.condition_range_inner(value, *inner, taken, depth / 2, budget, path_fact)
             }
             Some(Inst::Phi { incoming, .. }) => {
                 if incoming.len() > JOIN_PATHS {
@@ -1218,7 +1848,14 @@ impl<'f> EdgeRanges<'f> {
                         }
                         return None;
                     }
-                    let arm = self.condition_range(value, *incoming_value, taken, depth / 2, budget)?;
+                    let arm = self.condition_range_inner(
+                        value,
+                        *incoming_value,
+                        taken,
+                        depth / 2,
+                        budget,
+                        path_fact,
+                    )?;
                     out = Some(match out {
                         None => arm,
                         Some(prev) => prev.union_with(&arm)?,
@@ -1243,7 +1880,23 @@ impl<'f> EdgeRanges<'f> {
                     let other = if self.const_value(*lhs) == Some(0) { *rhs } else { *lhs };
                     if let Some((inner, held)) = self.flag_comparison(other) {
                         let truth = (held == (*pred == IntPred::Ne)) == taken;
-                        return self.condition_range(value, inner, truth, depth / 2, budget);
+                        return self.condition_range_inner(
+                            value,
+                            inner,
+                            truth,
+                            depth / 2,
+                            budget,
+                            path_fact,
+                        );
+                    }
+                    // The lifted flag may also be a boolean spill carried
+                    // through `and`/`or`/`phi`/`zext`. Its bit 0 is the
+                    // original comparison when that derivation is exact.
+                    let desired = (*pred == IntPred::Ne) == taken;
+                    if let Some(range) =
+                        self.flag_bit_range(value, other, desired, depth, budget)
+                    {
+                        return Some(range);
                     }
                 }
                 for k in 0..2 {
@@ -1265,6 +1918,20 @@ impl<'f> EdgeRanges<'f> {
                     if let Some(wv) = self.guard_equivalent(side, value) {
                         return Some(trunc_range(region, biara_ir::analysis::mask(wv), wv));
                     }
+                    // The flag-byte derivation proves this comparison ran on
+                    // the taken path. When every way the tested bit can be
+                    // the desired value comes from this same comparison (a
+                    // `Const(desired)` arm would have been rejected above),
+                    // the compared reload executed and no store to its slot
+                    // intervenes before the queried reload, which therefore
+                    // reads the same value even though its block does not
+                    // dominate: the comparison's arm is the only one that
+                    // reaches the query with that bit.
+                    if path_fact {
+                        if let Some(wv) = self.same_slot_equivalent(side, value) {
+                            return Some(trunc_range(region, biara_ir::analysis::mask(wv), wv));
+                        }
+                    }
                     // `and(X, Want)` against a dominating `and(X, Have)`.
                     if let (Some(Inst::Bin { op: BinOp::And, lhs: a0, rhs: a1, .. }), Some(Inst::Bin { op: BinOp::And, lhs: b0, rhs: b1, .. })) =
                         (self.f.inst(value), self.f.inst(side))
@@ -1278,7 +1945,14 @@ impl<'f> EdgeRanges<'f> {
                         }
                     }
                     if c == 0 && matches!(pred, IntPred::Eq | IntPred::Ne) {
-                        return self.condition_range(value, side, pred == IntPred::Ne, depth / 2, budget);
+                        return self.condition_range_inner(
+                            value,
+                            side,
+                            pred == IntPred::Ne,
+                            depth / 2,
+                            budget,
+                            path_fact,
+                        );
                     }
                 }
                 None
@@ -1380,6 +2054,94 @@ fn slot_effect(
         // a different-width store does not carry the load's value.
         StoreEffect::Clobber
     }
+}
+
+fn push_fact(out: &mut Vec<BitFact>, fact: BitFact) {
+    if !out.contains(&fact) {
+        out.push(fact);
+    }
+}
+
+fn invert_fact(fact: BitFact) -> BitFact {
+    match fact {
+        BitFact::Const(bit) => BitFact::Const(!bit),
+        BitFact::Cmp(cmp, inverted) => BitFact::Cmp(cmp, !inverted),
+        BitFact::Unknown => BitFact::Unknown,
+    }
+}
+
+fn and_fact(a: BitFact, b: BitFact) -> BitFact {
+    match (a, b) {
+        (BitFact::Const(false), _) | (_, BitFact::Const(false)) => BitFact::Const(false),
+        (BitFact::Const(true), x) | (x, BitFact::Const(true)) => x,
+        (BitFact::Cmp(c1, i1), BitFact::Cmp(c2, i2)) if c1 == c2 => {
+            if i1 == i2 {
+                BitFact::Cmp(c1, i1)
+            } else {
+                BitFact::Const(false)
+            }
+        }
+        _ => BitFact::Unknown,
+    }
+}
+
+fn or_fact(a: BitFact, b: BitFact) -> BitFact {
+    match (a, b) {
+        (BitFact::Const(true), _) | (_, BitFact::Const(true)) => BitFact::Const(true),
+        (BitFact::Const(false), x) | (x, BitFact::Const(false)) => x,
+        (BitFact::Cmp(c1, i1), BitFact::Cmp(c2, i2)) if c1 == c2 => {
+            if i1 == i2 {
+                BitFact::Cmp(c1, i1)
+            } else {
+                BitFact::Const(true)
+            }
+        }
+        _ => BitFact::Unknown,
+    }
+}
+
+fn xor_fact(a: BitFact, b: BitFact) -> BitFact {
+    match (a, b) {
+        (BitFact::Const(bit), x) | (x, BitFact::Const(bit)) => {
+            if bit {
+                invert_fact(x)
+            } else {
+                x
+            }
+        }
+        (BitFact::Cmp(c1, i1), BitFact::Cmp(c2, i2)) if c1 == c2 => {
+            BitFact::Const(i1 != i2)
+        }
+        _ => BitFact::Unknown,
+    }
+}
+
+fn combine_facts(
+    left: &[BitFact],
+    right: &[BitFact],
+    combine: fn(BitFact, BitFact) -> BitFact,
+) -> Vec<BitFact> {
+    let mut out = Vec::new();
+    for &a in left {
+        for &b in right {
+            push_fact(&mut out, combine(a, b));
+        }
+    }
+    if out.is_empty() {
+        out.push(BitFact::Unknown);
+    }
+    out
+}
+
+/// A contiguous interval covering both ranges, or the full width when one is
+/// wrapped/full. This is a hull, not a union: gaps are allowed, because a
+/// reload at a merge may read any arm's store.
+fn hull_range(a: ConstantRange, b: ConstantRange) -> ConstantRange {
+    let width = a.width.max(b.width);
+    if a.full || b.full || a.lo > a.hi || b.lo > b.hi {
+        return ConstantRange::full(width);
+    }
+    ConstantRange::new(a.lo.min(b.lo), a.hi.max(b.hi), width)
 }
 
 /// Whether the byte ranges `[a, a+a_bytes)` and `[b, b+b_bytes)` intersect.

@@ -266,6 +266,37 @@ fn resolve_site(
         }
         return res;
     };
+    // A load with several reaching stores is exactly one of them. A hull of
+    // those stored values covers every integer between them, and probing one
+    // of the in-between values substitutes a value the program cannot hold;
+    // enumerate the stored alternatives instead. `reaching_values` is only
+    // `Some` when the walk found a store on every path with no clobber, so
+    // this set is complete.
+    if matches!(f.inst(node), Some(Inst::Load { .. })) {
+        if let Some((load, alternatives)) = chain_alternatives(f, edges, &chain) {
+            if load == node && alternatives.len() as u64 <= max_entries {
+                for stored in &alternatives {
+                    let ev = Evaluator {
+                        f,
+                        read,
+                        edges,
+                        holes: Vec::new(),
+                        load_choice: Some((load, *stored)),
+                    };
+                    match ev.eval(root, 0) {
+                        Some(target) => {
+                            res.targets.insert(target as u64);
+                        }
+                        None => res.complete = false,
+                    }
+                }
+                if res.complete {
+                    res.limited = false;
+                }
+                return res;
+            }
+        }
+    }
     if probe {
         res.complete = false;
     }

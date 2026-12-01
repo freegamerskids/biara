@@ -20,6 +20,36 @@ fn fail<T>(msg: impl Into<String>) -> Result<T, VerifyError> {
     Err(VerifyError(msg.into()))
 }
 
+/// Check only value uses: every operand names a value defined in `f`.
+/// Cheap enough to run after every rewriting stage; the full [`verify`] also
+/// checks types, blocks and predecessors.
+pub fn verify_uses(f: &Function) -> Result<(), VerifyError> {
+    let Some(issue) = use_issues(f).into_iter().next() else {
+        return Ok(());
+    };
+    let site = match issue.inst {
+        Some(inst) => format!(
+            "block {} inst {:?} operand {}",
+            issue.block.0, inst, issue.operand
+        ),
+        None => format!(
+            "block {} terminator operand {}",
+            issue.block.0, issue.operand
+        ),
+    };
+    if issue.out_of_range {
+        fail(format!(
+            "{}: use of out-of-range value {:?} at {site}",
+            f.name, issue.value
+        ))
+    } else {
+        fail(format!(
+            "{}: use of value {:?} that is not defined in this function at {site}",
+            f.name, issue.value
+        ))
+    }
+}
+
 /// Check `f`. Returns the first problem found, naming the block and value.
 pub fn verify(f: &Function) -> Result<(), VerifyError> {
     let name = &f.name;
@@ -339,6 +369,73 @@ fn check_term(f: &Function, b: BlockId) -> Result<(), VerifyError> {
     }
 }
 
+/// One operand that does not name a value defined in its function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UseIssue {
+    pub value: ValueId,
+    /// True when the id is outside the function's arena.
+    pub out_of_range: bool,
+    /// The block containing the use.
+    pub block: BlockId,
+    /// The using instruction, or `None` for a terminator operand.
+    pub inst: Option<ValueId>,
+    /// The operand's position in that instruction/terminator.
+    pub operand: usize,
+}
+
+/// Every operand use that is not a definition in `f`.
+pub fn use_issues(f: &Function) -> Vec<UseIssue> {
+    let n = f.values.len();
+    let defined_here = |v: ValueId| -> bool {
+        match f.value(v) {
+            Value::Inst(_) => f.defined_in[v.0 as usize]
+                .and_then(|b| f.blocks.get(b.0 as usize))
+                .is_some_and(|b| b.insts.contains(&v)),
+            Value::Const(_) | Value::Param { .. } => true,
+        }
+    };
+    let mut out = Vec::new();
+    let mut visit = |v: ValueId, block: BlockId, inst: Option<ValueId>, operand: usize| {
+        if (v.0 as usize) >= n {
+            out.push(UseIssue { value: v, out_of_range: true, block, inst, operand });
+        } else if !defined_here(v) {
+            out.push(UseIssue { value: v, out_of_range: false, block, inst, operand });
+        }
+    };
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let block = BlockId(bi as u32);
+        for &i in &b.insts {
+            if let Some(inst) = f.inst(i) {
+                for (operand, o) in crate::operands(inst).enumerate() {
+                    visit(o, block, Some(i), operand);
+                }
+            }
+        }
+        for (operand, o) in b.term.as_ref().map(crate::term_operands).unwrap_or_default().into_iter().enumerate() {
+            visit(o, block, None, operand);
+        }
+    }
+    out
+}
+
+/// Total number of operand slots checked by [`use_issues`].
+pub fn use_count(f: &Function) -> usize {
+    f.blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .filter_map(|&i| f.inst(i))
+                .map(|i| crate::operands(i).count())
+                .sum::<usize>()
+                + b.term
+                    .as_ref()
+                    .map(|t| crate::term_operands(t).len())
+                    .unwrap_or(0)
+        })
+        .sum()
+}
+
 fn check_uses_in_range(f: &Function) -> Result<(), VerifyError> {
     let n = f.values.len();
     let mut check = |v: ValueId| -> Result<(), VerifyError> {
@@ -368,5 +465,71 @@ fn fmt_ty(t: &Type) -> String {
         Type::Int(w) => format!("i{w}"),
         Type::Ptr => "ptr".to_owned(),
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod use_tests {
+    use super::*;
+    use crate::build::Builder;
+    use crate::{BinOp, FuncType, Inst, Type, Value};
+
+    fn add_function() -> (Function, ValueId, BlockId) {
+        let mut b = Builder::new(
+            "f",
+            FuncType {
+                ret: Type::Int(64),
+                params: vec![Type::Int(64)],
+                varargs: false,
+            },
+        );
+        let p = b.add_param(Type::Int(64), "x");
+        let entry = b.add_block("entry");
+        let one = b.const_typed(1, 64);
+        let add = b.bin(entry, BinOp::Add, &Type::Int(64), p, one);
+        b.ret(entry, Some(add));
+        (b.finish(), add, entry)
+    }
+
+    #[test]
+    fn an_operand_from_outside_the_arena_is_reported() {
+        let (mut f, add, _) = add_function();
+        match f.value_mut(add) {
+            Value::Inst(inst) => {
+                let mut ops = crate::operands_mut(inst);
+                *ops.next().unwrap() = ValueId(999);
+            }
+            other => panic!("not an instruction: {other:?}"),
+        }
+        let issues = use_issues(&f);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].out_of_range);
+        assert!(verify_uses(&f).unwrap_err().0.contains("out-of-range"));
+    }
+
+    #[test]
+    fn an_instruction_use_not_listed_here_is_reported() {
+        let (mut f, add, entry) = add_function();
+        // A value id that is an instruction in the arena but is not listed by
+        // the block its `defined_in` names: exactly the shape a foreign id
+        // takes when another function's instruction id collides.
+        let foreign = ValueId(f.values.len() as u32);
+        f.values.push(Value::Inst(Inst::Fence));
+        f.defined_in.push(Some(entry));
+        f.pc.push(None);
+        match f.value_mut(add) {
+            Value::Inst(inst) => {
+                let mut ops = crate::operands_mut(inst);
+                *ops.next().unwrap() = foreign;
+            }
+            other => panic!("not an instruction: {other:?}"),
+        }
+        let issues = use_issues(&f);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(!issues[0].out_of_range);
+        assert!(verify_uses(&f)
+            .unwrap_err()
+            .0
+            .contains("not defined in this function"));
     }
 }

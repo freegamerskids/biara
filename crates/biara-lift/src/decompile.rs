@@ -1284,6 +1284,7 @@ fn prepare_c_with<'ctx>(
         Ok::<_, String>(())
     })
     .map_err(|e| Error::Llvm(format!("ABI form: {e}")))?;
+    crate::memory::verify_uses_stage(&module, "abi:final");
     module
         .verify()
         .map_err(|e| Error::Llvm(format!("ABI form: {e}")))?;

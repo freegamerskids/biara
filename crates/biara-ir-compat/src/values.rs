@@ -1309,11 +1309,60 @@ impl<'ctx> InstructionValue<'ctx> {
 
     /// Rewrite every use of this value to `other`.
     pub fn replace_all_uses_with(&self, other: &InstructionValue<'ctx>) {
+        // Debug measurement of the historical cross-function rewrite: count
+        // uses this instruction's id has in functions that do not own it.
+        // In-range ids are otherwise indistinguishable from a different
+        // function's value with the same id.
+        #[cfg(debug_assertions)]
+        let cross = {
+            let mut cross = 0usize;
+            if let Some(owner) = self.func {
+                self.ctx.with(self.ctx.module_id(), |m| {
+                    for (i, f) in m.module.functions.iter().enumerate() {
+                        if i == owner {
+                            continue;
+                        }
+                        let uses = f
+                            .blocks
+                            .iter()
+                            .flat_map(|b| {
+                                b.insts
+                                    .iter()
+                                    .filter_map(|&id| f.inst(id))
+                                    .flat_map(biara_ir::operands)
+                                    .chain(
+                                        b.term
+                                            .as_ref()
+                                            .map(biara_ir::term_operands)
+                                            .unwrap_or_default(),
+                                    )
+                            })
+                            .filter(|v| *v == self.id)
+                            .count();
+                        if uses > 0 {
+                            cross += uses;
+                            eprintln!(
+                                "cross_function_replace owner={owner} other_fn={i} other={} id={:?} uses={uses}",
+                                f.name, self.id
+                            );
+                        }
+                    }
+                });
+            }
+            cross
+        };
         self.ctx.with_mut(self.ctx.module_id(), |m| {
             for f in &mut m.module.functions {
                 biara_ir::pass::replace_all_uses(f, self.id, other.id);
             }
         });
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            cross, 0,
+            "replace_all_uses_with would rewrite {cross} use(s) outside the owning function"
+        );
+        #[cfg(not(debug_assertions))]
+        let _ = ();
     }
 
     /// Attach `node` under `kind`.

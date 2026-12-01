@@ -583,6 +583,7 @@ pub fn link_helpers(_module: &Module<'_>, path: &Path) -> Result<(), Error> {
 /// after its own DSE.
 pub fn optimize(module: &Module<'_>, machine: &TargetMachine, level: u8) -> Result<(), Error> {
     memory::canonicalize(module, machine)?;
+    memory::verify_uses_stage(module, "optimize:canonicalized");
     module
         .run_passes(
             &format!("default<O{level}>,function(dse,instcombine<no-verify-fixpoint>,simplifycfg)"),
@@ -590,10 +591,13 @@ pub fn optimize(module: &Module<'_>, machine: &TargetMachine, level: u8) -> Resu
             PassBuilderOptions::create(),
         )
         .map_err(|e| Error::Llvm(e.to_string()))?;
+    memory::verify_uses_stage(module, "optimize:after-passes");
     module.update(|m| {
         for f in &mut m.module.functions {
             biara_ir::pass::sink_dominance(f);
         }
     });
+    memory::verify_uses_stage(module, "optimize:final");
+    memory::assert_uses(module, "optimize:final");
     Ok(())
 }

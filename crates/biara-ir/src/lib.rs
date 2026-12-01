@@ -19,7 +19,7 @@ pub use analysis::{ConstantRange, Dominators, recompute_preds};
 pub use build::{ty_bytes, Builder};
 pub use analysis::recompute_preds as update_preds;
 pub use print::{print_function, print_module};
-pub use verify::{verify, VerifyError};
+pub use verify::{use_count, use_issues, verify, verify_uses, UseIssue, VerifyError};
 
 /// An integer comparison predicate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

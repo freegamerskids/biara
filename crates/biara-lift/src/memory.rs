@@ -69,14 +69,83 @@ impl<'m> Trimmer<'m> {
     }
 }
 
+/// Read-only verifier for cross-function value uses, run after every
+/// rewriting stage. Debug builds only; enable with `BIARA_VERIFY_IDS=1`.
+#[cfg(debug_assertions)]
+pub(crate) fn verify_uses_stage(module: &Module<'_>, stage: &str) {
+    if std::env::var_os("BIARA_VERIFY_IDS").is_none() {
+        return;
+    }
+    let mut functions = 0usize;
+    let mut operands = 0usize;
+    let mut bad_functions = 0usize;
+    let mut bad_operands = 0usize;
+    module.update(|m| {
+        for f in &m.module.functions {
+            functions += 1;
+            operands += biara_ir::use_count(f);
+            let issues = biara_ir::use_issues(f);
+            if issues.is_empty() {
+                continue;
+            }
+            bad_functions += 1;
+            bad_operands += issues.len();
+            for issue in issues.iter().take(4) {
+                let value_kind = if (issue.value.0 as usize) < f.values.len() {
+                    format!("{:?}", f.value(issue.value))
+                } else {
+                    "outside arena".to_owned()
+                };
+                let defined = if (issue.value.0 as usize) < f.defined_in.len() {
+                    Some(f.defined_in[issue.value.0 as usize])
+                } else {
+                    None
+                };
+                let use_inst = issue.inst.and_then(|i| f.inst(i));
+                eprintln!(
+                    "verify_uses stage={stage} fn={} value={:?} out_of_range={} block={} inst={:?} operand={} kind={} defined_in={:?} use_inst={:?}",
+                    f.name, issue.value, issue.out_of_range, issue.block.0, issue.inst, issue.operand, value_kind, defined, use_inst
+                );
+            }
+        }
+    });
+    eprintln!(
+        "verify_uses stage={stage} functions={functions} operands={operands} bad_functions={bad_functions} bad_operands={bad_operands}"
+    );
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn verify_uses_stage(_module: &Module<'_>, _stage: &str) {}
+
+/// Permanent debug-build assertion: after the final rewrite, every operand
+/// must name a value defined in its own function. A regression here means the
+/// emitted IR is wired across functions and every fact derived from it is
+/// suspect.
+#[cfg(debug_assertions)]
+pub(crate) fn assert_uses(module: &Module<'_>, stage: &str) {
+    module.update(|m| {
+        for f in &m.module.functions {
+            if let Err(e) = biara_ir::verify_uses(f) {
+                panic!("{stage}: {e}");
+            }
+        }
+    });
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn assert_uses(_module: &Module<'_>, _stage: &str) {}
+
 /// Promote registers to SSA values and fold address arithmetic, then rebase
 /// guest pointers and scope memory accesses; the first step of every
 /// pipeline. (Explicit `instcombine` verifies its fixpoint and aborts the
 /// process on large lifted functions; the default pipelines do not.)
 pub(crate) fn canonicalize(module: &Module<'_>, machine: &TargetMachine) -> Result<(), Error> {
     trim(module, machine);
+    verify_uses_stage(module, "trim");
     rebase_guest_pointers(module)?;
+    verify_uses_stage(module, "rebase");
     scope_memory(module);
+    verify_uses_stage(module, "scope");
     Ok(())
 }
 
@@ -93,8 +162,11 @@ fn trim(module: &Module<'_>, machine: &TargetMachine) {
 /// Preserve integer guest address expressions for readonly target evaluation.
 pub(crate) fn simplify_targets(module: &Module<'_>, machine: &TargetMachine) -> Result<(), Error> {
     trim(module, machine);
+    verify_uses_stage(module, "targets:trim");
     scope_memory(module);
-    simplify_local(module, machine)
+    simplify_local(module, machine)?;
+    verify_uses_stage(module, "targets:final");
+    Ok(())
 }
 
 fn simplify_local(module: &Module<'_>, machine: &TargetMachine) -> Result<(), Error> {

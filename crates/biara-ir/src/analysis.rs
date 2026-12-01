@@ -41,6 +41,17 @@ impl Dominators {
                     if rpo_num[p.0 as usize] == u32::MAX {
                         continue; // unreachable predecessor
                     }
+                    // Cooper-Harvey-Kennedy: a predecessor whose idom is not
+                    // set yet has not been visited in this or an earlier
+                    // sweep, so it cannot contribute an intersection. Folding
+                    // it in via `intersect`'s `None => entry` fallback poisons
+                    // the result permanently: for a loop header whose back
+                    // edge is such a predecessor, every later sweep intersects
+                    // the back-edge chain up to the header's own (wrong) idom
+                    // and keeps the entry instead of the real dominator.
+                    if idom[p.0 as usize].is_none() && p != entry {
+                        continue;
+                    }
                     new = Some(match new {
                         None => p,
                         Some(cur) => intersect(p, cur, &idom, &rpo_num, entry),
@@ -637,5 +648,202 @@ pub fn recompute_preds(f: &mut Function) {
             }
             index += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod dominator_tests {
+    use super::*;
+    use crate::build::Builder;
+    use crate::{BlockId, Function, FuncType, Type};
+
+    fn function(build: impl FnOnce(&mut Builder)) -> Function {
+        let ty = FuncType {
+            ret: Type::Void,
+            params: Vec::new(),
+            varargs: false,
+        };
+        let mut b = Builder::new("dominators", ty);
+        build(&mut b);
+        b.finish()
+    }
+
+    fn reachable(f: &Function) -> Vec<BlockId> {
+        let entry = f.entry.expect("function entry");
+        let mut seen = vec![false; f.blocks.len()];
+        let mut out = vec![entry];
+        let mut stack = vec![entry];
+        seen[entry.0 as usize] = true;
+        while let Some(b) = stack.pop() {
+            let Some(term) = f.blocks[b.0 as usize].term.as_ref() else {
+                continue;
+            };
+            for s in crate::successor_blocks(term) {
+                if !seen[s.0 as usize] {
+                    seen[s.0 as usize] = true;
+                    out.push(s);
+                    stack.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    /// Graph definition: `a` dominates `b` iff removing `a` makes `b`
+    /// unreachable from the entry. `b` must be reachable and `a != b`.
+    fn brute_dominates(f: &Function, a: BlockId, b: BlockId) -> bool {
+        if a == b {
+            return true;
+        }
+        let entry = f.entry.expect("function entry");
+        if b == entry {
+            return false;
+        }
+        let mut seen = vec![false; f.blocks.len()];
+        let mut stack = vec![entry];
+        seen[entry.0 as usize] = true;
+        while let Some(x) = stack.pop() {
+            if x == a {
+                continue;
+            }
+            let Some(term) = f.blocks[x.0 as usize].term.as_ref() else {
+                continue;
+            };
+            for s in crate::successor_blocks(term) {
+                if s == b {
+                    return false;
+                }
+                if !seen[s.0 as usize] {
+                    seen[s.0 as usize] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        true
+    }
+
+    /// The dominator relation must agree with the graph definition for every
+    /// reachable pair, and every immediate dominator must be a real dominator.
+    fn check_against_graph(f: &Function) {
+        let doms = Dominators::new(f);
+        let reachable = reachable(f);
+        let entry = f.entry.expect("function entry");
+        for &b in &reachable {
+            match doms.idom(b) {
+                None => assert_eq!(b, entry, "only the entry lacks an idom"),
+                Some(d) => {
+                    assert_ne!(d, b);
+                    assert!(
+                        brute_dominates(f, d, b),
+                        "idom({:?}) = {:?} is not a dominator",
+                        b,
+                        d
+                    );
+                }
+            }
+            for &a in &reachable {
+                assert_eq!(
+                    doms.dominates(a, b),
+                    brute_dominates(f, a, b),
+                    "dominates({:?}, {:?}) disagrees with reachability",
+                    a,
+                    b
+                );
+            }
+        }
+    }
+
+    /// The back edge's block has a lower id than the forward predecessor, so
+    /// it is visited first and its `idom` is still unset when the header is
+    /// intersected. Folding that predecessor in through the `None => entry`
+    /// fallback once pinned the header to the entry.
+    #[test]
+    fn a_loop_header_whose_back_edge_is_processed_first_keeps_its_dominator() {
+        let f = function(|b| {
+            let entry = b.add_block("entry");
+            let back = b.add_block("back");
+            let header = b.add_block("header");
+            let forward = b.add_block("forward");
+            let exit = b.add_block("exit");
+            let cond = b.const_typed(0, 1);
+            b.br(entry, forward);
+            b.cond_br(forward, cond, header, exit);
+            b.cond_br(header, cond, back, exit);
+            b.br(back, header);
+            b.ret(exit, None);
+            assert!(back.0 < forward.0);
+        });
+        let doms = Dominators::new(&f);
+        let header = BlockId(2);
+        let forward = BlockId(3);
+        assert_eq!(doms.idom(header), Some(forward));
+        check_against_graph(&f);
+    }
+
+    #[test]
+    fn nested_loops_have_the_expected_dominators() {
+        let f = function(|b| {
+            let entry = b.add_block("entry");
+            let outer = b.add_block("outer");
+            let inner = b.add_block("inner");
+            let inner_latch = b.add_block("inner_latch");
+            let outer_latch = b.add_block("outer_latch");
+            let exit = b.add_block("exit");
+            let cond = b.const_typed(0, 1);
+            b.br(entry, outer);
+            b.cond_br(outer, cond, inner, exit);
+            b.cond_br(inner, cond, inner_latch, outer_latch);
+            b.br(inner_latch, inner);
+            b.br(outer_latch, outer);
+            b.ret(exit, None);
+        });
+        let doms = Dominators::new(&f);
+        assert!(doms.dominates(BlockId(0), BlockId(2)));
+        assert!(doms.dominates(BlockId(1), BlockId(2)));
+        assert!(doms.dominates(BlockId(2), BlockId(3)));
+        check_against_graph(&f);
+    }
+
+    /// Two entries into one strongly connected component: neither entry
+    /// dominates the other, and the analysis must still agree with the graph.
+    #[test]
+    fn an_irreducible_two_entry_loop_is_analysed_soundly() {
+        let f = function(|b| {
+            let entry = b.add_block("entry");
+            let a = b.add_block("a");
+            let c = b.add_block("b");
+            let exit = b.add_block("exit");
+            let cond = b.const_typed(0, 1);
+            b.cond_br(entry, cond, a, c);
+            b.cond_br(a, cond, c, exit);
+            b.cond_br(c, cond, a, exit);
+            b.ret(exit, None);
+        });
+        let doms = Dominators::new(&f);
+        assert!(!doms.dominates(BlockId(1), BlockId(2)));
+        assert!(!doms.dominates(BlockId(2), BlockId(1)));
+        check_against_graph(&f);
+    }
+
+    #[test]
+    fn a_diamond_join_is_dominated_only_by_the_branch_block() {
+        let f = function(|b| {
+            let entry = b.add_block("entry");
+            let left = b.add_block("left");
+            let right = b.add_block("right");
+            let join = b.add_block("join");
+            let exit = b.add_block("exit");
+            let cond = b.const_typed(0, 1);
+            b.cond_br(entry, cond, left, right);
+            b.br(left, join);
+            b.br(right, join);
+            b.br(join, exit);
+            b.ret(exit, None);
+        });
+        let doms = Dominators::new(&f);
+        assert!(doms.dominates(BlockId(0), BlockId(3)));
+        assert!(!doms.dominates(BlockId(1), BlockId(3)));
+        assert!(!doms.dominates(BlockId(2), BlockId(3)));
+        check_against_graph(&f);
     }
 }

@@ -644,23 +644,40 @@ impl<'a> CallSites<'a> {
         let mut ranges: Vec<(usize, usize, IntValue, InstructionValue)> = Vec::new();
         let mut returns = Vec::new();
         let mut register_returns: BTreeMap<String, Vec<Arg>> = BTreeMap::new();
-        let register_value = |reaching, g| match reaching {
-            Reaching::Entry if g == self.sp => Arg::Stack(0),
-            Reaching::Entry => Arg::Incoming(name(info, g)),
-            Reaching::Call(call) if self.homes[&self.ret] != g => {
-                register_result(returned(call), name(info, g))
+        let register_value = |mut reaching, g| {
+            // Pure intrinsics and transparent helpers never write the guest
+            // register homes. The reaching-store chase stops at a call, so
+            // step over such a call to the value the register had before it;
+            // otherwise a preserved callee-saved register looks clobbered by
+            // a rotate/flag helper and its caller binding is lost.
+            let mut steps = 0;
+            while let Reaching::Call(call) = reaching {
+                if steps >= 16
+                    || g == self.homes[&self.ret]
+                    || (!is_intrinsic(call) && !is_transparent_helper(call))
+                {
+                    break;
+                }
+                let off = info.globals[g as usize].mem_offset;
+                reaching = fx.reaching_store(call, off);
+                steps += 1;
             }
-            r => classify(r).unwrap_or(Arg::Unknown),
+            match reaching {
+                Reaching::Entry if g == self.sp => Arg::Stack(0),
+                Reaching::Entry => Arg::Incoming(name(info, g)),
+                Reaching::Call(call) if self.homes[&self.ret] != g => {
+                    register_result(returned(call), name(info, g))
+                }
+                r => classify(r).unwrap_or(Arg::Unknown),
+            }
         };
         for bb in f.get_basic_blocks() {
             for inst in bb.get_instructions() {
                 let return_boundary = inst.get_opcode() == InstructionOpcode::Call
                     && CallSiteValue::try_from(inst)
                         .ok()
-                        .and_then(|call| call.get_called_fn_value())
-                        .is_some_and(|callee| {
-                            callee.get_name().to_bytes() == RETURN_MARKER.as_bytes()
-                        });
+                        .and_then(|call| call.get_called_fn_name())
+                        .is_some_and(|callee| callee == RETURN_MARKER);
                 if return_boundary {
                     if let Some(pc) = pc_of(inst, pc_kind) {
                         let value = match fx.reaching_store(inst, self.ret) {
@@ -1447,6 +1464,9 @@ fn symbolic_arg<'ctx>(
 }
 
 struct FunctionFacts<'ctx> {
+    /// The function whose IR the facts describe; instruction ids repeat
+    /// across functions, so arena reads need its index.
+    func: FunctionValue<'ctx>,
     env: PointerValue<'ctx>,
     entry: BasicBlock<'ctx>,
     /// Env offset of the result register.
@@ -1500,6 +1520,7 @@ impl<'ctx> FunctionFacts<'ctx> {
         let env = f.get_nth_param(0).unwrap().into_pointer_value();
         let entry = f.get_first_basic_block().unwrap();
         let mut facts = Self {
+            func: f,
             env,
             entry,
             ret,
@@ -1721,11 +1742,21 @@ impl<'ctx> FunctionFacts<'ctx> {
         }
     }
 
-    /// `ptr` as the entry stack pointer plus a constant, by arithmetic
-    /// alone (an address loaded from memory is not followed).
+    /// `ptr` as the entry stack pointer plus a constant. Arithmetic over an
+    /// entry register answers first; otherwise follow a spilled stack pointer
+    /// through its builder alloca.
     fn frame_offset(&self, ptr: BasicValueEnum<'ctx>, depth: u32) -> Option<i64> {
-        let address = self.register_address(ptr, depth)?;
-        (address.reg == self.sp).then_some(address.off)
+        if let Some(address) = self.register_address(ptr, depth) {
+            return (address.reg == self.sp).then_some(address.off);
+        }
+        // The stack pointer is spilled to a builder alloca; `register_address`
+        // only sees entry-register loads. Follow the alloca chain to the
+        // frame value so an `rbp - k` and an `rsp + j` spelling of the same
+        // slot compare equal.
+        match self.symbolic(ptr)? {
+            Sym::Reg(reg, off) if reg == self.sp => Some(off),
+            _ => None,
+        }
     }
 
     /// An address derived directly from an entry register.
@@ -2310,7 +2341,25 @@ impl<'ctx> FunctionFacts<'ctx> {
         {
             return arg;
         }
+        // `Inst::Un` has no inkwell opcode of its own and is exposed as
+        // `Call`; read the arena instruction before treating a Call as a
+        // real call. `not` is the aarch64 `bic` lowering and must remain an
+        // expression.
+        let arena = self.func.ctx().update(|m| {
+            m.module.functions[self.func.index()]
+                .inst(inst.ir_id())
+                .cloned()
+        });
+        let is_call = matches!(arena, Some(biara_ir::Inst::Call { .. }));
+        let is_not = matches!(
+            arena,
+            Some(biara_ir::Inst::Un {
+                op: biara_ir::UnOp::Not,
+                ..
+            })
+        );
         let op = match inst.get_opcode() {
+            InstructionOpcode::Call if is_not => Some(IntOp::Not),
             InstructionOpcode::Add => Some(IntOp::Add),
             InstructionOpcode::Sub => Some(IntOp::Sub),
             InstructionOpcode::Mul => Some(IntOp::Mul),
@@ -2336,13 +2385,16 @@ impl<'ctx> FunctionFacts<'ctx> {
             }
             InstructionOpcode::Call => CallSiteValue::try_from(inst)
                 .ok()
-                .and_then(|call| call.get_called_fn_value())
-                .and_then(|f| {
-                    let n = f.get_name().to_bytes();
-                    if n.starts_with(b"llvm.fshl.") {
+                .and_then(|call| call.get_called_fn_name())
+                .and_then(|n| {
+                    // Intrinsic declarations are commonly absent from the
+                    // module's function index; the callee name is in the IR.
+                    if n.starts_with("llvm.fshl.") {
                         Some(IntOp::Fshl)
-                    } else if n.starts_with(b"llvm.fshr.") {
+                    } else if n.starts_with("llvm.fshr.") {
                         Some(IntOp::Fshr)
+                    } else if n == "helper_udiv64" || n == "helper_udiv" {
+                        Some(IntOp::UDiv)
                     } else {
                         None
                     }
@@ -2392,9 +2444,12 @@ impl<'ctx> FunctionFacts<'ctx> {
             _ => None,
         };
         let Some(op) = op else { return Arg::Unknown };
+        // A call's operand 0 is the callee; intrinsic arguments start at 1.
+        // The ordinary instruction forms have no callee operand.
+        let first = if is_call { 1 } else { 0 };
         let mut args = Vec::with_capacity(op.arity());
         for k in 0..op.arity() {
-            let Some(v) = operand(k as u32) else {
+            let Some(v) = operand(first + k as u32) else {
                 return Arg::Unknown;
             };
             let arg = self.argument_at(v, info, returned, depth + 1, budget);
@@ -2402,6 +2457,14 @@ impl<'ctx> FunctionFacts<'ctx> {
                 return arg;
             }
             args.push(arg);
+        }
+        // QEMU's divide-by-zero result is not the LLVM poison value this op
+        // models. Only a proven non-zero constant divisor may use it; every
+        // other division stays unknown.
+        if op == IntOp::UDiv
+            && !matches!(args.get(1), Some(Arg::Const(divisor)) if *divisor != 0)
+        {
+            return Arg::Unknown;
         }
         Arg::expression(op, bits, args)
     }
@@ -2462,6 +2525,22 @@ impl<'ctx> FunctionFacts<'ctx> {
             InstructionOpcode::Load => {
                 if let Some(&g) = self.entry_loads.get(&inst) {
                     return Some(Sym::Reg(g, 0));
+                }
+                // A load of a builder-local alloca is the value most recently
+                // stored there. The lifter spills the guest stack/base
+                // pointers to allocas at entry and updates those allocas as
+                // the frame changes (`push`, `mov rbp,rsp`, `sub rsp,N`), so
+                // following the alloca chain is what proves that an
+                // `rbp - k` address and an `rsp + j` address name the same
+                // slot. `reaching_alloca` only answers when one store
+                // dominates the load on every path; otherwise this declines.
+                if let Some(ptr) = operand(0)
+                    && ptr
+                        .as_instruction_value()
+                        .is_some_and(|i| i.get_opcode() == InstructionOpcode::Alloca)
+                    && let Some(stored) = self.reaching_alloca(inst, ptr)
+                {
+                    return self.symbolic_at(stored, depth + 1);
                 }
                 // The result register, reloaded after a call.
                 if self.home_offset(inst.get_operand(0)) == Some(self.ret) {
@@ -2575,30 +2654,33 @@ fn memory_barrier(inst: InstructionValue) -> bool {
 }
 
 fn is_intrinsic(call: InstructionValue) -> bool {
+    // Intrinsic declarations are commonly absent from the module's function
+    // index; the callee name is still in the call's own IR.
     CallSiteValue::try_from(call)
         .ok()
-        .and_then(|c| c.get_called_fn_value())
-        .is_some_and(|f| f.get_name().to_bytes().starts_with(b"llvm."))
+        .and_then(|c| c.get_called_fn_name())
+        .is_some_and(|n| n.starts_with("llvm."))
 }
 
 /// Register homes survive readonly helpers and helpers whose explicit
 /// footprint preserves globals. Guest-memory writes have a separate barrier.
 fn is_transparent_helper(call: InstructionValue) -> bool {
-    CallSiteValue::try_from(call)
-        .ok()
-        .and_then(|c| c.get_called_fn_value())
-        .is_some_and(|f| {
-            f.get_name().to_str().ok().is_some_and(|n| {
-                n == crate::tables::MARKER
-                    || n == RETURN_MARKER
-                    || n.strip_prefix("helper_")
-                        .is_some_and(biara_tcg::preserves_globals)
-            }) || f
-                .get_enum_attribute(
-                    AttributeLoc::Function,
-                    Attribute::get_named_enum_kind_id("memory"),
-                )
-                .is_some_and(|attr| attr.get_enum_value() & 0b10_10_10 == 0)
+    let Some(call) = CallSiteValue::try_from(call).ok() else {
+        return false;
+    };
+    let by_name = call.get_called_fn_name().is_some_and(|n| {
+        n == crate::tables::MARKER
+            || n == RETURN_MARKER
+            || n.strip_prefix("helper_")
+                .is_some_and(biara_tcg::preserves_globals)
+    });
+    by_name
+        || call.get_called_fn_value().is_some_and(|f| {
+            f.get_enum_attribute(
+                AttributeLoc::Function,
+                Attribute::get_named_enum_kind_id("memory"),
+            )
+            .is_some_and(|attr| attr.get_enum_value() & 0b10_10_10 == 0)
         })
 }
 

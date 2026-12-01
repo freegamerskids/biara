@@ -17,6 +17,8 @@ pub enum IntOp {
     Shl,
     LShr,
     AShr,
+    UDiv,
+    Not,
     Trunc,
     ZExt { from: u32 },
     SExt { from: u32 },
@@ -36,8 +38,9 @@ impl IntOp {
             | Self::Xor
             | Self::Shl
             | Self::LShr
-            | Self::AShr => 2,
-            Self::Trunc | Self::ZExt { .. } | Self::SExt { .. } => 1,
+            | Self::AShr
+            | Self::UDiv => 2,
+            Self::Not | Self::Trunc | Self::ZExt { .. } | Self::SExt { .. } => 1,
             Self::Fshl | Self::Fshr => 3,
         }
     }
@@ -113,6 +116,17 @@ impl IntOp {
                     }
                 }
             }
+            Self::UDiv => {
+                // QEMU's divide-by-zero result is not LLVM's poison value;
+                // only a concrete non-zero divisor may be evaluated here.
+                let divisor = args[1] & mask;
+                if divisor == 0 {
+                    None
+                } else {
+                    Some((args[0] & mask) / divisor)
+                }
+            }
+            Self::Not => Some(!args[0] & mask),
             Self::Trunc => Some(args[0] & mask),
             Self::ZExt { from } => {
                 if from == 0 || from > 64 || from > bits {
@@ -181,6 +195,8 @@ mod tests {
         assert_eq!(IntOp::Shl.arity(), 2);
         assert_eq!(IntOp::LShr.arity(), 2);
         assert_eq!(IntOp::AShr.arity(), 2);
+        assert_eq!(IntOp::UDiv.arity(), 2);
+        assert_eq!(IntOp::Not.arity(), 1);
         assert_eq!(IntOp::Trunc.arity(), 1);
         assert_eq!(IntOp::ZExt { from: 8 }.arity(), 1);
         assert_eq!(IntOp::SExt { from: 8 }.arity(), 1);
@@ -300,6 +316,17 @@ mod tests {
         assert_eq!(IntOp::AShr.apply(8, &[0x80, 257]), Some(0xc0));
         assert_eq!(IntOp::Fshl.apply(3, &[5, 2, 8]), Some(5));
         assert_eq!(IntOp::Fshr.apply(3, &[5, 2, 8]), Some(2));
+    }
+
+    #[test]
+    fn division_and_not_mask_to_width() {
+        assert_eq!(IntOp::UDiv.apply(8, &[7, 2]), Some(3));
+        assert_eq!(IntOp::UDiv.apply(64, &[u64::MAX, 2]), Some(u64::MAX / 2));
+        // A zero divisor is not LLVM poison here; it stays unknown.
+        assert_eq!(IntOp::UDiv.apply(8, &[7, 0]), None);
+        assert_eq!(IntOp::Not.apply(8, &[0x0f]), Some(0xf0));
+        assert_eq!(IntOp::Not.apply(8, &[0xff]), Some(0));
+        assert_eq!(IntOp::Not.apply(64, &[0]), Some(u64::MAX));
     }
 
     #[test]

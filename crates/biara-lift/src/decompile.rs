@@ -1248,6 +1248,8 @@ fn prepare_c_with<'ctx>(
 
     // Owned ABI-form inputs: the register table, signatures, call sites and
     // helper roles are built from the recovered analysis above.
+    crate::memory::verify_uses_stage(&module, "abi:in");
+    crate::memory::assert_uses(&module, "abi:in");
     let conv_owned = crate::abi_form::Conv {
         sp,
         pc,
@@ -1285,6 +1287,7 @@ fn prepare_c_with<'ctx>(
     })
     .map_err(|e| Error::Llvm(format!("ABI form: {e}")))?;
     crate::memory::verify_uses_stage(&module, "abi:final");
+    crate::memory::assert_uses(&module, "abi:final");
     module
         .verify()
         .map_err(|e| Error::Llvm(format!("ABI form: {e}")))?;

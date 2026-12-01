@@ -1299,10 +1299,27 @@ impl<'ctx> InstructionValue<'ctx> {
             return;
         }
         self.ctx.with_mut(self.ctx.module_id(), |m| {
-            for f in &mut m.module.functions {
-                for blk in &mut f.blocks {
-                    blk.insts.retain(|v| *v != self.id);
-                }
+            // Value ids are local to a function. Removing `id` from every
+            // function would erase an unrelated instruction that happens to
+            // share the id (the `show` peer count is exactly how the old
+            // blanket retain dropped a live load). Keep the owner, and clear
+            // its `defined_in` so no stale definition outlives the block
+            // entry.
+            let owner = self.func.or_else(|| {
+                m.module
+                    .functions
+                    .iter()
+                    .position(|f| f.blocks.iter().any(|b| b.insts.contains(&self.id)))
+            });
+            let Some(owner) = owner else { return };
+            let Some(f) = m.module.functions.get_mut(owner) else {
+                return;
+            };
+            for blk in &mut f.blocks {
+                blk.insts.retain(|v| *v != self.id);
+            }
+            if let Some(defined) = f.defined_in.get_mut(self.id.0 as usize) {
+                *defined = None;
             }
         });
     }

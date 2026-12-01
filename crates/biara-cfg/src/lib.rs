@@ -755,6 +755,7 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                 continue;
             };
             let mut added = Vec::new();
+            let mut fresh = Vec::new();
             let mut has_jump = false;
             while pc < end {
                 if pc != entry && self.opts.function_starts.contains(&pc) {
@@ -763,10 +764,12 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                 if pc != entry && self.cfg.functions.contains_key(&pc) {
                     break;
                 }
-                if self.cfg.blocks.contains_key(&pc) {
-                    break;
-                }
-                if !self.translate(pc, 0) {
+                // A checkpoint can restore a cold-tail block from an earlier
+                // round. Reuse it so attaching the tail does not depend on how
+                // many recovery rounds ran; a block that fails this round is
+                // left orphaned and dropped by the reachability prune.
+                let existing = self.cfg.blocks.contains_key(&pc);
+                if !existing && !self.translate(pc, 0) {
                     break;
                 }
                 let Some(block) = self.cfg.blocks.get(&pc) else {
@@ -774,13 +777,23 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                 };
                 let next = block.end();
                 if next <= pc || next > end {
-                    self.cfg.blocks.remove(&pc);
+                    if !existing {
+                        self.cfg.blocks.remove(&pc);
+                    }
                     break;
                 }
+                // A jump to the block's own end is the fallthrough a cut
+                // translation synthesises before the next known block, not a
+                // direct transfer: attaching it would claim padding as a cold
+                // tail and add a spurious edge.
                 has_jump |= block.exits.iter().any(|exit| {
-                    matches!(exit.kind, ExitKind::Jump(target) if target >= entry && target < end)
+                    matches!(exit.kind, ExitKind::Jump(target)
+                        if target != next && target >= entry && target < end)
                 });
                 added.push(pc);
+                if !existing {
+                    fresh.push(pc);
+                }
                 pc = next;
             }
             if has_jump {
@@ -788,7 +801,7 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                     function.blocks.extend(added);
                 }
             } else {
-                for pc in added {
+                for pc in fresh {
                     self.cfg.blocks.remove(&pc);
                 }
             }

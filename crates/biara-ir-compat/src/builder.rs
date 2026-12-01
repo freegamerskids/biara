@@ -181,7 +181,7 @@ impl<'ctx> Builder<'ctx> {
         // Value ids are per function: resolve in the function being built,
         // never by scanning (another function's id would answer wrongly).
         let bits = self.arena_int_bits(id).unwrap_or(64);
-        IntValue::new(self.ctx, id, bits)
+        IntValue::new(self.ctx, id, bits).with_owner(self.func())
     }
 
     // ---- arithmetic -----------------------------------------------------
@@ -200,7 +200,7 @@ impl<'ctx> Builder<'ctx> {
             lhs: a,
             rhs: b,
         });
-        IntValue::new(self.ctx, id, bits)
+        IntValue::new(self.ctx, id, bits).with_owner(self.func())
     }
 
     pub fn build_int_add(&self, a: IntValue<'ctx>, b: IntValue<'ctx>, _n: &str) -> Result<IntValue<'ctx>, BuilderError> {
@@ -278,7 +278,7 @@ impl<'ctx> Builder<'ctx> {
             lhs: a,
             rhs: b,
         });
-        Ok(IntValue::new(self.ctx, id, 1))
+        Ok(IntValue::new(self.ctx, id, 1).with_owner(self.func()))
     }
 
     pub fn build_select(&self, cond: IntValue<'ctx>, yes: IntValue<'ctx>, no: IntValue<'ctx>, _n: &str) -> Result<BasicValueEnum<'ctx>, BuilderError> {
@@ -290,7 +290,9 @@ impl<'ctx> Builder<'ctx> {
             .unwrap_or(handle_bits);
         let ty = biara_ir::Type::Int(bits);
         let id = self.emit(biara_ir::Inst::Select { ty, cond: c, yes: y, no: n });
-        Ok(BasicValueEnum::IntValue(IntValue::new(self.ctx, id, bits)))
+        Ok(BasicValueEnum::IntValue(
+            IntValue::new(self.ctx, id, bits).with_owner(self.func()),
+        ))
     }
 
     pub fn build_int_truncate(&self, v: IntValue<'ctx>, ty: IntType<'ctx>, _n: &str) -> Result<IntValue<'ctx>, BuilderError> {
@@ -305,7 +307,7 @@ impl<'ctx> Builder<'ctx> {
         }
         let id = self.emit(biara_ir::Inst::Trunc { from, to, value });
         // The result width is the destination's, whatever the arena says.
-        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()))
+        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()).with_owner(self.func()))
     }
 
     pub fn build_int_z_extend(&self, v: IntValue<'ctx>, ty: IntType<'ctx>, _n: &str) -> Result<IntValue<'ctx>, BuilderError> {
@@ -318,7 +320,7 @@ impl<'ctx> Builder<'ctx> {
         }
         let id = self.emit(biara_ir::Inst::Zext { from, to, value });
         // The result width is the destination's, whatever the arena says.
-        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()))
+        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()).with_owner(self.func()))
     }
 
     pub fn build_int_s_extend(&self, v: IntValue<'ctx>, ty: IntType<'ctx>, _n: &str) -> Result<IntValue<'ctx>, BuilderError> {
@@ -331,7 +333,7 @@ impl<'ctx> Builder<'ctx> {
         }
         let id = self.emit(biara_ir::Inst::Sext { from, to, value });
         // The result width is the destination's, whatever the arena says.
-        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()))
+        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()).with_owner(self.func()))
     }
 
     // ---- memory ---------------------------------------------------------
@@ -343,7 +345,7 @@ impl<'ctx> Builder<'ctx> {
     ) -> Result<PointerValue<'ctx>, BuilderError> {
         let ir = ty.into().to_ir();
         let id = self.emit(biara_ir::Inst::Alloca { ty: ir });
-        Ok(PointerValue::new(self.ctx, id))
+        Ok(PointerValue::new(self.ctx, id).with_owner(self.func()))
     }
 
     pub fn build_load(
@@ -360,8 +362,12 @@ impl<'ctx> Builder<'ctx> {
             align: 1,
         });
         Ok(match &ir {
-            biara_ir::Type::Int(bits) => BasicValueEnum::IntValue(IntValue::new(self.ctx, id, *bits)),
-            biara_ir::Type::Ptr => BasicValueEnum::PointerValue(PointerValue::new(self.ctx, id)),
+            biara_ir::Type::Int(bits) => BasicValueEnum::IntValue(
+                IntValue::new(self.ctx, id, *bits).with_owner(self.func()),
+            ),
+            biara_ir::Type::Ptr => BasicValueEnum::PointerValue(
+                PointerValue::new(self.ctx, id).with_owner(self.func()),
+            ),
             _ => {
                 let t = self.ctx.intern(ir);
                 BasicValueEnum::StructValue(StructValue {
@@ -407,7 +413,7 @@ impl<'ctx> Builder<'ctx> {
             to: biara_ir::Type::Ptr,
             value,
         });
-        Ok(PointerValue::new(self.ctx, id))
+        Ok(PointerValue::new(self.ctx, id).with_owner(self.func()))
     }
 
     pub fn build_ptr_to_int(&self, p: PointerValue<'ctx>, ty: IntType<'ctx>, _n: &str) -> Result<IntValue<'ctx>, BuilderError> {
@@ -416,7 +422,7 @@ impl<'ctx> Builder<'ctx> {
             to: biara_ir::Type::Int(ty.get_bit_width()),
             value: p.id,
         });
-        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()))
+        Ok(IntValue::new(self.ctx, id, ty.get_bit_width()).with_owner(self.func()))
     }
 
     pub fn build_gep(&self, _elem: IntType<'ctx>, base: PointerValue<'ctx>, offsets: &[IntValue<'ctx>], _n: &str) -> Result<PointerValue<'ctx>, BuilderError> {
@@ -431,7 +437,7 @@ impl<'ctx> Builder<'ctx> {
             base: base.id,
             offset,
         });
-        Ok(PointerValue::new(self.ctx, id))
+        Ok(PointerValue::new(self.ctx, id).with_owner(self.func()))
     }
 
     // ---- control flow ---------------------------------------------------
@@ -577,8 +583,12 @@ impl<'ctx> Builder<'ctx> {
             ty: elem_ty.clone(),
         });
         Ok(match elem_ty.int_bits() {
-            Some(b) => BasicValueEnum::IntValue(IntValue::new(self.ctx, id, b)),
-            None => BasicValueEnum::PointerValue(PointerValue::new(self.ctx, id)),
+            Some(b) => BasicValueEnum::IntValue(
+                IntValue::new(self.ctx, id, b).with_owner(self.func()),
+            ),
+            None => BasicValueEnum::PointerValue(
+                PointerValue::new(self.ctx, id).with_owner(self.func()),
+            ),
         })
     }
 }
@@ -604,10 +614,12 @@ impl<'ctx> CallReturn<'ctx> {
                 _m: PhantomData,
             }),
             biara_ir::Type::Int(b) => {
-                ValueKind::Basic(BasicValueEnum::IntValue(IntValue::new(self.ctx, self.id, *b)))
+                ValueKind::Basic(BasicValueEnum::IntValue(
+                    IntValue::new(self.ctx, self.id, *b).with_owner(self.func),
+                ))
             }
             biara_ir::Type::Ptr => ValueKind::Basic(BasicValueEnum::PointerValue(
-                PointerValue::new(self.ctx, self.id),
+                PointerValue::new(self.ctx, self.id).with_owner(self.func),
             )),
             other => {
                 let ty = self.ctx.intern(other.clone());

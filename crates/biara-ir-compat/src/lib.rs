@@ -32,7 +32,7 @@ pub use support::{AddressSpace, AtomicOrdering, IntPredicate, OptimizationLevel,
 pub use values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue,
     InstructionOpcode, InstructionValue, IntValue, MetadataValue, Operand, PhiValue, PointerValue,
-    StringRef, ValueKind,
+    StringRef, ValueKind, owner_mismatch_count,
 };
 
 

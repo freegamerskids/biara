@@ -199,27 +199,47 @@ fn scope_memory(module: &Module<'_>) {
     let (guest, env) = (scope("biara.guest"), scope("biara.env"));
     let (scope_kind, noalias_kind) = (cx.get_kind_id("alias.scope"), cx.get_kind_id("noalias"));
     for f in module.get_functions() {
-        let Some(env_arg) = lifted_env(f) else {
+        if f.count_params() != 1 || f.count_basic_blocks() == 0 {
+            continue;
+        }
+        let index = f.index();
+        // Classify by arena value id, in the function being scoped. A
+        // `BasicValueEnum` carries an id that repeats in every function;
+        // walking it through the compatibility handles can name a peer
+        // function's instruction.
+        let spaces = f.ctx().update(|m| {
+            let af = &m.module.functions[index];
+            let env = *af.params.first()?;
+            if af.ty(env) != biara_ir::Type::Ptr {
+                return None;
+            }
+            let mut spaces = std::collections::HashMap::new();
+            for block in &af.blocks {
+                for &id in &block.insts {
+                    let ptr = match af.inst(id) {
+                        Some(biara_ir::Inst::Load { ptr, .. })
+                        | Some(biara_ir::Inst::Store { ptr, .. }) => *ptr,
+                        _ => continue,
+                    };
+                    if let Some(space) = space_at(af, ptr, env) {
+                        spaces.insert(id, space);
+                    }
+                }
+            }
+            Some(spaces)
+        });
+        let Some(spaces) = spaces else {
             continue;
         };
         for bb in f.get_basic_block_iter() {
             for inst in bb.get_instructions() {
-                let ptr = match inst.get_opcode() {
-                    InstructionOpcode::Load => 0,
-                    InstructionOpcode::Store => 1,
-                    _ => continue,
-                };
-                let Some(BasicValueEnum::PointerValue(p)) =
-                    inst.get_operand(ptr).and_then(|o| o.value())
-                else {
+                let Some(&space) = spaces.get(&inst.ir_id()) else {
                     continue;
                 };
-                let (own, other): (MetadataValue<'_>, MetadataValue<'_>) =
-                    match space(p.into(), env_arg) {
-                        Some(Space::Guest) => (guest, env),
-                        Some(Space::Env) => (env, guest),
-                        None => continue,
-                    };
+                let (own, other): (MetadataValue<'_>, MetadataValue<'_>) = match space {
+                    Space::Guest => (guest, env),
+                    Space::Env => (env, guest),
+                };
                 inst.set_metadata(own, scope_kind).unwrap();
                 inst.set_metadata(other, noalias_kind).unwrap();
             }
@@ -227,29 +247,29 @@ fn scope_memory(module: &Module<'_>) {
     }
 }
 
-/// The `env` argument of a lifted function (one pointer parameter, with a
-/// body).
-fn lifted_env(f: FunctionValue<'_>) -> Option<BasicValueEnum<'_>> {
-    (f.count_params() == 1 && f.count_basic_blocks() > 0)
-        .then(|| f.get_nth_param(0))
-        .flatten()
-        .filter(|p| p.is_pointer_value())
-}
-
-/// Whether `p` points into guest memory (derived from `inttoptr`) or into
-/// the CPU state (derived from `env`), looking through GEPs.
-fn space<'ctx>(mut p: BasicValueEnum<'ctx>, env: BasicValueEnum<'ctx>) -> Option<Space> {
-    loop {
+/// Whether `p` points into guest memory (derived from an `inttoptr` cast) or
+/// into the CPU state (the `env` parameter), looking through GEPs. Every
+/// value is read in `f`, the function that owns the access.
+fn space_at(
+    f: &biara_ir::Function,
+    mut p: biara_ir::ValueId,
+    env: biara_ir::ValueId,
+) -> Option<Space> {
+    for _ in 0..64 {
         if p == env {
             return Some(Space::Env);
         }
-        let inst = p.as_instruction_value()?;
-        match inst.get_opcode() {
-            InstructionOpcode::IntToPtr => return Some(Space::Guest),
-            InstructionOpcode::GetElementPtr => p = inst.get_operand(0)?.value()?,
+        match f.inst(p)? {
+            biara_ir::Inst::Cast {
+                from: biara_ir::Type::Int(_),
+                to: biara_ir::Type::Ptr,
+                ..
+            } => return Some(Space::Guest),
+            biara_ir::Inst::Gep { base, .. } => p = *base,
             _ => return None,
         }
     }
+    None
 }
 
 /// Rewrite `inttoptr (add %base, C)` as `gep i8, (inttoptr %base), C`
@@ -265,23 +285,37 @@ pub(crate) fn rebase_guest_pointers(module: &Module<'_>) -> Result<(), Error> {
         let Some(entry) = f.get_first_basic_block() else {
             continue;
         };
+        let index = f.index();
         let mut sites = Vec::new();
         for bb in f.get_basic_block_iter() {
             let mut i = bb.get_first_instruction();
             while let Some(inst) = i {
                 i = inst.get_next_instruction();
-                if inst.get_opcode() == InstructionOpcode::IntToPtr
-                    && let Some((base, off)) = base_offset(inst)
-                {
-                    sites.push((inst, base, off));
-                }
+                // Read the cast and its add in the owning function's arena.
+                // The compatibility handles carry ids that repeat across
+                // functions; a peer function's id is a different cast.
+                let id = inst.ir_id();
+                let found = f.ctx().update(|m| {
+                    base_offset(&m.module.functions[index], id)
+                });
+                let Some((base_id, off, base_is_lhs)) = found else {
+                    continue;
+                };
+                sites.push((inst, base_id, off, base_is_lhs));
             }
         }
-        let mut bases: Vec<(IntValue<'_>, biara_ir_compat::values::PointerValue<'_>)> = Vec::new();
-        for (inst, base, off) in sites {
-            let base_ptr = match bases.iter().find(|(v, _)| *v == base) {
+        let mut bases: Vec<(biara_ir::ValueId, biara_ir_compat::values::PointerValue<'_>)> =
+            Vec::new();
+        for (inst, base_id, off, base_is_lhs) in sites {
+            let base_ptr = match bases.iter().find(|(id, _)| *id == base_id) {
                 Some(&(_, p)) => p,
                 None => {
+                    let Some(base) = base_handle(inst, base_is_lhs) else {
+                        continue;
+                    };
+                    if base.value_id() != Some(base_id) {
+                        continue;
+                    }
                     // Right after the definition; phis stay grouped at the
                     // top of their block, arguments go to the entry.
                     // The base's defining block, when it has one; a value the
@@ -299,7 +333,7 @@ pub(crate) fn rebase_guest_pointers(module: &Module<'_>) -> Result<(), Error> {
                     };
                     b.position_before(&at.expect("a block ends in a terminator"));
                     let p = b.build_int_to_ptr(base, ptr, "")?;
-                    bases.push((base, p));
+                    bases.push((base_id, p));
                     p
                 }
             };
@@ -316,24 +350,58 @@ pub(crate) fn rebase_guest_pointers(module: &Module<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// `(%base, C)` when `inst` is `inttoptr (add %base, C)` with a non-constant
-/// `%base` of 64 bits.
-fn base_offset<'ctx>(inst: InstructionValue<'ctx>) -> Option<(IntValue<'ctx>, i64)> {
-    // A store of a pointer stores a pointer; there is no integer to rebase.
+/// The base operand of the `add` feeding an `inttoptr` cast. The arena
+/// analysis already selected which side is the base.
+fn base_handle<'ctx>(inst: InstructionValue<'ctx>, base_is_lhs: bool) -> Option<IntValue<'ctx>> {
     let BasicValueEnum::IntValue(addr) = inst.get_operand(0)?.value()? else {
         return None;
     };
     let add = addr.as_instruction()?;
-    if add.get_opcode() != InstructionOpcode::Add || addr.get_type().get_bit_width() != 64 {
-        return None;
-    }
-    let operand = |i| match add.get_operand(i)?.value()? {
+    let operand = if base_is_lhs { 0 } else { 1 };
+    match add.get_operand(operand)?.value()? {
         BasicValueEnum::IntValue(v) => Some(v),
         _ => None,
+    }
+}
+
+/// `(base, C, base_is_lhs)` when `id` is an `inttoptr (add %base, C)` with a
+/// non-constant 64-bit `%base`, read in `f`.
+fn base_offset(
+    f: &biara_ir::Function,
+    id: biara_ir::ValueId,
+) -> Option<(biara_ir::ValueId, i64, bool)> {
+    let addr = match f.inst(id)? {
+        biara_ir::Inst::Cast {
+            from: biara_ir::Type::Int(64),
+            to: biara_ir::Type::Ptr,
+            value,
+        } => *value,
+        _ => return None,
     };
-    let (x, c) = (operand(0)?, operand(1)?);
-    let off = c.get_sign_extended_constant()?;
-    (!x.is_const()).then_some((x, off))
+    if f.ty(addr) != biara_ir::Type::Int(64) {
+        return None;
+    }
+    let (lhs, rhs) = match f.inst(addr)? {
+        biara_ir::Inst::Bin {
+            op: biara_ir::BinOp::Add,
+            ty: biara_ir::Type::Int(64),
+            lhs,
+            rhs,
+        } => (*lhs, *rhs),
+        _ => return None,
+    };
+    let (base, constant, base_is_lhs) = if f.constant(lhs).is_none() {
+        (lhs, rhs, true)
+    } else if f.constant(rhs).is_none() {
+        (rhs, lhs, false)
+    } else {
+        return None;
+    };
+    if f.ty(base) != biara_ir::Type::Int(64) {
+        return None;
+    }
+    let off = f.constant(constant)?.as_i128()? as i64;
+    Some((base, off, base_is_lhs))
 }
 
 fn first_non_phi(bb: BasicBlock<'_>) -> Option<InstructionValue<'_>> {

@@ -4,6 +4,40 @@ use crate::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use crate::Context;
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Handles that named a value id outside the function they claimed to own.
+/// Value ids repeat across functions; a silent cross-function fallback feeds
+/// wrong instructions and types into every consumer, so the accessors count
+/// and decline instead. Tests assert this stays zero for normal IR.
+static OWNER_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// How many handle lookups have been rejected as owner mismatches.
+pub fn owner_mismatch_count() -> usize {
+    OWNER_MISMATCHES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_owner_mismatches() {
+    OWNER_MISMATCHES.store(0, Ordering::Relaxed);
+}
+
+fn owner_mismatch() {
+    OWNER_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether `f`'s blocks list `id` as an instruction.
+fn listed_instruction(f: &biara_ir::Function, id: biara_ir::ValueId) -> bool {
+    f.defined_in
+        .get(id.0 as usize)
+        .copied()
+        .flatten()
+        .is_some_and(|b| {
+            f.blocks
+                .get(b.0 as usize)
+                .is_some_and(|block| block.insts.contains(&id))
+        })
+}
 
 /// Which value a call returned.
 pub enum ValueKind<'ctx> {
@@ -303,31 +337,29 @@ impl<'ctx> IntValue<'ctx> {
     pub(crate) fn equal(&self, other: &Self) -> bool {
         match (self.src, other.src) {
             (IntSource::Const(a), IntSource::Const(b)) => a == b && self.bits == other.bits,
-            (IntSource::Value(a), IntSource::Value(b)) => a == b,
+            (IntSource::Value(a), IntSource::Value(b)) => a == b && self.func == other.func,
             // A literal and the value that holds it are the same number: an
             // operand read back from a store is the literal, while a handle
             // the builder interned is the value.
             (IntSource::Const(a), IntSource::Value(b))
             | (IntSource::Value(b), IntSource::Const(a)) => {
+                let (value_owner, value_bits) = if matches!(self.src, IntSource::Value(_)) {
+                    (self.func, self.bits)
+                } else {
+                    (other.func, other.bits)
+                };
                 self.bits == other.bits
                     && self
                         .ctx
                         .with(self.ctx.module_id(), |m| {
-                            m.module
-                                .functions
-                                .iter()
-                                .find_map(|f| {
-                                    // Value ids are per function: only an arena
-                                    // that holds this id can describe it.
-                                    let entry = f.values.get(b.0 as usize)?;
-                                    match entry {
-                                        biara_ir::Value::Const(biara_ir::Constant::Int {
-                                            bits,
-                                            width,
-                                        }) => Some(*bits == a && *width == self.bits),
-                                        _ => None,
-                                    }
-                                })
+                            let f = m.module.functions.get(value_owner?)?;
+                            match f.values.get(b.0 as usize)? {
+                                biara_ir::Value::Const(biara_ir::Constant::Int {
+                                    bits,
+                                    width,
+                                }) => Some(*bits == a && *width == value_bits),
+                                _ => None,
+                            }
                         })
                         .unwrap_or(false)
             }
@@ -378,7 +410,7 @@ impl<'ctx> IntValue<'ctx> {
     }
 
     /// The arena id, materialising a constant if needed is the builder's job.
-    pub(crate) fn value_id(&self) -> Option<biara_ir::ValueId> {
+    pub fn value_id(&self) -> Option<biara_ir::ValueId> {
         match self.src {
             IntSource::Value(id) => Some(id),
             IntSource::Const(_) => None,
@@ -425,13 +457,14 @@ pub struct PointerValue<'ctx> {
 
 impl<'ctx> PartialEq for PointerValue<'ctx> {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.func == other.func
     }
 }
 impl<'ctx> Eq for PointerValue<'ctx> {}
 impl<'ctx> std::hash::Hash for PointerValue<'ctx> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
+        self.func.hash(state);
     }
 }
 
@@ -901,7 +934,7 @@ impl<'ctx> PartialEq for InstructionValue<'ctx> {
     fn eq(&self, other: &Self) -> bool {
         // Value ids repeat across functions, so two handles with the same id
         // are only the same instruction when they name the same function.
-        self.id == other.id && self.term == other.term
+        self.id == other.id && self.term == other.term && self.func == other.func
     }
 }
 impl<'ctx> Eq for InstructionValue<'ctx> {}
@@ -909,6 +942,7 @@ impl<'ctx> std::hash::Hash for InstructionValue<'ctx> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
         self.term.hash(state);
+        self.func.hash(state);
     }
 }
 impl<'ctx> PartialOrd for InstructionValue<'ctx> {
@@ -918,64 +952,95 @@ impl<'ctx> PartialOrd for InstructionValue<'ctx> {
 }
 impl<'ctx> Ord for InstructionValue<'ctx> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.id, self.term).cmp(&(other.id, other.term))
+        (self.id, self.term, self.func).cmp(&(other.id, other.term, other.func))
     }
 }
 
 impl<'ctx> InstructionValue<'ctx> {
+    /// The function this handle belongs to, if the handle or the modules can
+    /// prove it unambiguously. A stated owner is authoritative; a stale one
+    /// is a mismatch, never a licence to search another function.
+    pub(crate) fn owner_index(&self) -> Option<usize> {
+        self.ctx.with(self.ctx.module_id(), |m| {
+            if let Some(i) = self.func {
+                let Some(f) = m.module.functions.get(i) else {
+                    owner_mismatch();
+                    return None;
+                };
+                if (self.id.0 as usize) < f.values.len() {
+                    return Some(i);
+                }
+                owner_mismatch();
+                return None;
+            }
+            // An unowned handle can only name an instruction when exactly one
+            // function lists it. Constants and parameters have no owner and
+            // are not instructions.
+            let mut found = None;
+            for (i, f) in m.module.functions.iter().enumerate() {
+                if listed_instruction(f, self.id) {
+                    if found.is_some() {
+                        owner_mismatch();
+                        return None;
+                    }
+                    found = Some(i);
+                }
+            }
+            found
+        })
+    }
+
     /// The opcode, which the analyses match on.
     pub fn get_opcode(&self) -> InstructionOpcode {
         if let Some(b) = self.term {
-            return self.ctx.with(self.module_id_public(), |m| {
-                m.module
-                    .functions
-                    .iter()
-                    .find_map(|f| f.blocks.get(b.0 as usize))
-                    .map(|blk| match blk.term.as_ref().unwrap_or(&biara_ir::Terminator::Unreachable) {
-                        biara_ir::Terminator::Ret(_) => InstructionOpcode::Ret,
-                        biara_ir::Terminator::Br(_) => InstructionOpcode::Br,
-                        biara_ir::Terminator::CondBr { .. } => InstructionOpcode::CondBr,
-                        biara_ir::Terminator::Switch { .. } => InstructionOpcode::Switch,
-                        biara_ir::Terminator::Unreachable => InstructionOpcode::Unreachable,
+            let owner = self.ctx.with(self.ctx.module_id(), |m| {
+                self.func
+                    .filter(|i| m.module.functions.get(*i).is_some_and(|f| f.blocks.get(b.0 as usize).is_some()))
+                    .or_else(|| {
+                        let mut found = None;
+                        for (i, f) in m.module.functions.iter().enumerate() {
+                            if f.blocks.get(b.0 as usize).is_some() {
+                                if found.is_some() {
+                                    owner_mismatch();
+                                    return None;
+                                }
+                                found = Some(i);
+                            }
+                        }
+                        found
                     })
-                    .unwrap_or(InstructionOpcode::Unreachable)
             });
-        }
-        self.ctx
-            .with(self.ctx.module_id(), |m| {
-                // Value ids repeat across functions, so the id alone does not
-                // say which function owns this instruction. The one whose
-                // block actually lists it does.
-                // The stated owner answers only when its blocks really list
-                // the id; otherwise the function that lists it does. Taking
-                // `self.func` on trust reports another function's opcode,
-                // because ids repeat across functions.
-                let listed = |f: &biara_ir::Function| {
-                    f.defined_in
-                        .get(self.id.0 as usize)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|b| {
-                            f.blocks
-                                .get(b.0 as usize)
-                                .is_some_and(|x| x.insts.contains(&self.id))
-                        })
-                };
-                let owner = |m: &crate::ModuleData| -> Option<usize> {
-                    let by_owner = self
-                        .func
-                        .and_then(|i| m.module.functions.get(i))
-                        .filter(|f| listed(f))
-                        .map(|_| self.func.unwrap_or(0));
-                    by_owner.or_else(|| {
-                        m.module.functions.iter().position(|f| listed(f))
-                    })
-                };
-                let f = owner(m).and_then(|i| m.module.functions.get(i))?;
-                f.inst(self.id)
-                    .map(|i| InstructionOpcode::from_inst(i, f))
+            let Some(owner) = owner else {
+                return InstructionOpcode::Unreachable;
+            };
+            return self.ctx.with(self.ctx.module_id(), |m| {
+                let f = m.module.functions.get(owner)?;
+                let term = f.blocks.get(b.0 as usize)?.term.as_ref()?;
+                Some(match term {
+                    biara_ir::Terminator::Ret(_) => InstructionOpcode::Ret,
+                    biara_ir::Terminator::Br(_) => InstructionOpcode::Br,
+                    biara_ir::Terminator::CondBr { .. } => InstructionOpcode::CondBr,
+                    biara_ir::Terminator::Switch { .. } => InstructionOpcode::Switch,
+                    biara_ir::Terminator::Unreachable => InstructionOpcode::Unreachable,
+                })
             })
-            .unwrap_or(InstructionOpcode::Call)
+            .unwrap_or(InstructionOpcode::Unreachable);
+        }
+        let Some(owner) = self.owner_index() else {
+            return InstructionOpcode::Unreachable;
+        };
+        self.ctx.with(self.ctx.module_id(), |m| {
+            let f = m.module.functions.get(owner)?;
+            if !listed_instruction(f, self.id) {
+                if f.inst(self.id).is_some() {
+                    owner_mismatch();
+                }
+                return Some(InstructionOpcode::Unreachable);
+            }
+            f.inst(self.id)
+                .map(|i| InstructionOpcode::from_inst(i, f))
+        })
+        .unwrap_or(InstructionOpcode::Unreachable)
     }
 
     /// Read an integer constant from this instruction's own value arena.
@@ -1050,45 +1115,35 @@ impl<'ctx> InstructionValue<'ctx> {
     }
 
     fn operand(&self, id: biara_ir::ValueId) -> Operand<'ctx> {
-        // Value ids repeat across functions: resolve in the owner, or in the
-        // function whose block actually lists the value.
-        // Value ids repeat across functions, so the owner decides the type:
-        // the same id in another function may be a different value entirely.
-        let listed = |f: &biara_ir::Function| {
-            f.defined_in
-                .get(id.0 as usize)
-                .copied()
-                .flatten()
-                .is_some_and(|b| {
-                    f.blocks
-                        .get(b.0 as usize)
-                        .is_some_and(|b| b.insts.contains(&id))
-                })
-        };
-        // The stated owner decides when its blocks actually list the id; the
-        // function that lists it answers otherwise. Falling back only on
-        // "arena long enough" would read another function's value.
-        let owner = self.ctx.with(self.ctx.module_id(), |m| {
-            let by_owner = self
-                .func
-                .and_then(|i| m.module.functions.get(i))
-                .filter(|f| listed(f))
-                .map(|_| self.func.unwrap_or(0));
-            by_owner.or_else(|| {
+        // The handle's owner is the instruction's own function. An operand of
+        // that instruction is a constant, parameter or instruction in the
+        // same arena, so its type must come from there; scanning a peer
+        // function whose arena happens to be long enough reads a different
+        // value's type. Only an unowned handle may fall back, and then only
+        // to the single function that lists the id.
+        let owner = self.owner_index();
+        let type_owner = owner.or_else(|| {
+            self.ctx.with(self.ctx.module_id(), |m| {
                 m.module
                     .functions
                     .iter()
-                    .position(|f| listed(f))
-                    .or_else(|| {
-                        m.module.functions.iter().position(|f| {
-                            (id.0 as usize) < f.values.len()
-                        })
+                    .position(|f| {
+                        f.defined_in
+                            .get(id.0 as usize)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|b| {
+                                f.blocks
+                                    .get(b.0 as usize)
+                                    .is_some_and(|b| b.insts.contains(&id))
+                            })
                     })
             })
         });
         let ty = self.ctx.with(self.ctx.module_id(), |m| {
-            owner
+            type_owner
                 .and_then(|i| m.module.functions.get(i))
+                .filter(|f| (id.0 as usize) < f.values.len())
                 .map(|f| f.ty(id))
                 .unwrap_or(biara_ir::Type::Int(64))
         });
@@ -1132,16 +1187,9 @@ impl<'ctx> InstructionValue<'ctx> {
             });
         }
         // A `gep` in inkwell's shape is (base, offset): the offset is an
-        // immediate here, so it is still named. An unowned handle falls back
-        // to any function that lists the id, as it always did.
-        let inst = self.resolve_inst().or_else(|| {
-            self.ctx.with(self.ctx.module_id(), |m| {
-                m.module
-                    .functions
-                    .iter()
-                    .find_map(|f| f.inst(self.id).cloned())
-            })
-        });
+        // immediate here, so it is still named. An unresolved handle has no
+        // instruction to count; never read another function's operand count.
+        let inst = self.resolve_inst();
         match inst {
             Some(biara_ir::Inst::Gep { .. }) => 2,
             Some(other) => biara_ir::operands(&other).count() as u32,
@@ -1161,12 +1209,10 @@ impl<'ctx> InstructionValue<'ctx> {
     /// The type of this instruction's result.
     pub fn get_type(&self) -> crate::types::AnyTypeEnum<'ctx> {
         let ty = self.ctx.with(self.ctx.module_id(), |m| {
-            m.module
-                .functions
-                .iter()
-                .find_map(|f| {
-                    ((self.id.0 as usize) < f.values.len()).then(|| f.ty(self.id))
-                })
+            self.owner_index()
+                .and_then(|i| m.module.functions.get(i))
+                .filter(|f| (self.id.0 as usize) < f.values.len())
+                .map(|f| f.ty(self.id))
         });
         match ty {
             Some(t) => crate::types::AnyTypeEnum::from_ir(self.ctx, &t),
@@ -1204,33 +1250,19 @@ impl<'ctx> InstructionValue<'ctx> {
         if self.term.is_some() {
             return None;
         }
+        let owner = self.owner_index()?;
         self.ctx.with(self.ctx.module_id(), |m| {
-            // With a stated owner, only that function may answer, and only if
-            // it really holds this instruction: an id can be inside the
-            // arena while naming a constant, and then `inst` says so.
-            let by_owner = self
-                .func
-                .and_then(|i| m.module.functions.get(i))
-                .filter(|f| f.inst(self.id).is_some());
-            match self.func {
-                Some(_) => by_owner.and_then(|f| f.inst(self.id).cloned()),
-                None => m
-                    .module
-                    .functions
-                    .iter()
-                    .find(|f| {
-                        f.defined_in
-                            .get(self.id.0 as usize)
-                            .copied()
-                            .flatten()
-                            .is_some_and(|b| {
-                                f.blocks
-                                    .get(b.0 as usize)
-                                    .is_some_and(|x| x.insts.contains(&self.id))
-                            })
-                    })
-                    .and_then(|f| f.inst(self.id).cloned()),
+            let f = m.module.functions.get(owner)?;
+            if !listed_instruction(f, self.id) {
+                // A constant or parameter id is not an instruction. If the
+                // owner's arena nevertheless holds an instruction at this id,
+                // the handle was built against the wrong function.
+                if f.inst(self.id).is_some() {
+                    owner_mismatch();
+                }
+                return None;
             }
+            f.inst(self.id).cloned()
         })
     }
 
@@ -1326,60 +1358,18 @@ impl<'ctx> InstructionValue<'ctx> {
 
     /// Rewrite every use of this value to `other`.
     pub fn replace_all_uses_with(&self, other: &InstructionValue<'ctx>) {
-        // Debug measurement of the historical cross-function rewrite: count
-        // uses this instruction's id has in functions that do not own it.
-        // In-range ids are otherwise indistinguishable from a different
-        // function's value with the same id.
-        #[cfg(debug_assertions)]
-        let cross = {
-            let mut cross = 0usize;
-            if let Some(owner) = self.func {
-                self.ctx.with(self.ctx.module_id(), |m| {
-                    for (i, f) in m.module.functions.iter().enumerate() {
-                        if i == owner {
-                            continue;
-                        }
-                        let uses = f
-                            .blocks
-                            .iter()
-                            .flat_map(|b| {
-                                b.insts
-                                    .iter()
-                                    .filter_map(|&id| f.inst(id))
-                                    .flat_map(biara_ir::operands)
-                                    .chain(
-                                        b.term
-                                            .as_ref()
-                                            .map(biara_ir::term_operands)
-                                            .unwrap_or_default(),
-                                    )
-                            })
-                            .filter(|v| *v == self.id)
-                            .count();
-                        if uses > 0 {
-                            cross += uses;
-                            eprintln!(
-                                "cross_function_replace owner={owner} other_fn={i} other={} id={:?} uses={uses}",
-                                f.name, self.id
-                            );
-                        }
-                    }
-                });
-            }
-            cross
+        // Value ids repeat across functions. Rewriting by id in every
+        // function changes an unrelated instruction in a peer function; only
+        // the owner may answer. An unowned handle is resolved by the single
+        // function whose block lists the id, exactly as reads are.
+        let Some(owner) = self.owner_index() else {
+            return;
         };
         self.ctx.with_mut(self.ctx.module_id(), |m| {
-            for f in &mut m.module.functions {
+            if let Some(f) = m.module.functions.get_mut(owner) {
                 biara_ir::pass::replace_all_uses(f, self.id, other.id);
             }
         });
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            cross, 0,
-            "replace_all_uses_with would rewrite {cross} use(s) outside the owning function"
-        );
-        #[cfg(not(debug_assertions))]
-        let _ = ();
     }
 
     /// Attach `node` under `kind`.
@@ -1626,60 +1616,44 @@ pub struct CallSiteValue<'ctx> {
 
 impl<'ctx> CallSiteValue<'ctx> {
     pub fn try_from(i: InstructionValue<'ctx>) -> Result<Self, String> {
-        let is_call = i.ctx.with(i.ctx.module_id(), |m| {
-            m.module
-                .functions
-                .iter()
-                .enumerate()
-                .filter(|(at, _)| i.func.is_none_or(|o| o == *at))
-                .any(|(_, f)| {
-                    matches!(
-                        f.defined_in.get(i.id.0 as usize).copied().flatten()
-                            .and_then(|b| f.blocks.get(b.0 as usize))
-                            .filter(|b| b.insts.contains(&i.id))
-                            .and_then(|_| f.inst(i.id)),
-                        Some(biara_ir::Inst::Call { .. })
-                    )
-                })
-        });
-        if is_call {
+        // `resolve_inst` enforces the owner; a stale handle must not find a
+        // call in another function with the same id.
+        if matches!(i.resolve_inst(), Some(biara_ir::Inst::Call { .. })) {
             Ok(Self { inner: i })
         } else {
             Err("not a call".into())
         }
     }
 
-    pub fn get_called_fn_value(&self) -> Option<FunctionValue<'ctx>> {
-        // The call's own function decides which instruction this is, and only
-        // that function can interpret its operands. An unowned handle (made
-        // by a port that had no context) falls back to any function that
-        // holds the id.
-        let owner = self.inner.func;
-        let name = self.inner.ctx.with(self.inner.ctx.module_id(), |m| {
-            let f = match owner {
-                Some(i) => m.module.functions.get(i)?,
-                None => m
-                    .module
-                    .functions
-                    .iter()
-                    .find(|f| {
-                        f.inst(self.inner.id)
-                            .is_some_and(|i| matches!(i, biara_ir::Inst::Call { .. }))
-                    })?,
-            };
-            let biara_ir::Inst::Call { callee, .. } = f.inst(self.inner.id)? else {
+    /// The callee's name from the IR, even when the declaration has no
+    /// `FunctionValue` in the module index (intrinsic declarations commonly
+    /// do not). The owner is enforced by `resolve_inst`.
+    pub fn get_called_fn_name(&self) -> Option<String> {
+        let owner = self.inner.owner_index()?;
+        let id = self.inner.id;
+        self.inner.ctx.with(self.inner.ctx.module_id(), |m| {
+            let f = m.module.functions.get(owner)?;
+            let biara_ir::Inst::Call { callee, .. } = f.inst(id)? else {
                 return None;
             };
             let callee = *callee;
             if callee.0 as usize >= f.values.len() {
                 return None;
             }
-            let biara_ir::Value::Const(biara_ir::Constant::Function(n)) = f.value(callee) else {
-                return None;
-            };
-            Some(n.clone())
+            match f.value(callee) {
+                biara_ir::Value::Const(biara_ir::Constant::Function(n)) => Some(n.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    pub fn get_called_fn_value(&self) -> Option<FunctionValue<'ctx>> {
+        // The owner enforced by `resolve_inst` decides both the callee and
+        // its name. An id collision in another function is not a substitute.
+        let name = self.get_called_fn_name()?;
+        let idx = self.inner.ctx.with(self.inner.ctx.module_id(), |m| {
+            m.index.get(&name).copied()
         })?;
-        let idx = self.inner.ctx.with(self.inner.ctx.module_id(), |m| m.index.get(&name).copied())?;
         Some(FunctionValue::new(self.inner.ctx, idx))
     }
 
@@ -1932,13 +1906,7 @@ impl<'ctx> TryFrom<InstructionValue<'ctx>> for PhiValue<'ctx> {
     type Error = String;
 
     fn try_from(v: InstructionValue<'ctx>) -> Result<Self, String> {
-        let is_phi = v.ctx.with(v.module_id_public(), |m| {
-            m.module
-                .functions
-                .iter()
-                .any(|f| matches!(f.inst(v.id), Some(biara_ir::Inst::Phi { .. })))
-        });
-        if is_phi {
+        if matches!(v.resolve_inst(), Some(biara_ir::Inst::Phi { .. })) {
             Ok(Self { inner: v })
         } else {
             Err("not a phi".into())
@@ -1952,17 +1920,10 @@ impl<'ctx> PhiValue<'ctx> {
     }
 
     pub fn count_incoming(&self) -> u32 {
-        let ctx = self.inner.ctx;
-        ctx.with(ctx.module_id(), |m| {
-            m.module
-                .functions
-                .iter()
-                .find_map(|f| match f.inst(self.inner.id) {
-                    Some(biara_ir::Inst::Phi { incoming, .. }) => Some(incoming.len() as u32),
-                    _ => None,
-                })
-                .unwrap_or(0)
-        })
+        match self.inner.resolve_inst() {
+            Some(biara_ir::Inst::Phi { incoming, .. }) => incoming.len() as u32,
+            _ => 0,
+        }
     }
 
     /// Incoming edge `i`, if it exists.
@@ -1977,24 +1938,18 @@ impl<'ctx> PhiValue<'ctx> {
         &self,
     ) -> Vec<(BasicValueEnum<'ctx>, crate::basic_block::BasicBlock<'ctx>)> {
         let ctx = self.inner.ctx;
-        let edges = ctx
-            .with(ctx.module_id(), |m| {
-                m.module
-                    .functions
-                    .iter()
-                    .find_map(|f| match f.inst(self.inner.id) {
-                        Some(biara_ir::Inst::Phi { incoming, .. }) => Some(incoming.clone()),
-                        _ => None,
-                    })
-            })
-            .unwrap_or_default();
+        let edges = match self.inner.resolve_inst() {
+            Some(biara_ir::Inst::Phi { incoming, .. }) => incoming,
+            _ => Vec::new(),
+        };
+        let phi_owner = self.inner.owner_index();
         edges
             .into_iter()
             .map(|(v, b)| {
                 // The phi's own function types its operands: value ids repeat
                 // across functions, so any arena merely long enough can
                 // answer with the wrong width or kind.
-                let owner = self.inner.func;
+                let owner = phi_owner;
                 let ty = ctx.with(ctx.module_id(), |m| {
                     owner
                         .and_then(|i| m.module.functions.get(i))
@@ -2010,18 +1965,61 @@ impl<'ctx> PhiValue<'ctx> {
                     ),
                     _ => BasicValueEnum::IntValue(IntValue::new(ctx, v, 64).with_owner(owner)),
                 };
-                let owner = ctx.with(ctx.module_id(), |m| {
-                    m.module
-                        .functions
-                        .iter()
-                        .position(|f| f.blocks.get(b.0 as usize).is_some())
+                let block_owner = ctx.with(ctx.module_id(), |m| {
+                    phi_owner
+                        .filter(|i| m.module.functions.get(*i).is_some_and(|f| f.blocks.get(b.0 as usize).is_some()))
+                        .or_else(|| {
+                            m.module
+                                .functions
+                                .iter()
+                                .position(|f| f.blocks.get(b.0 as usize).is_some())
+                        })
                         .unwrap_or(0)
                 });
                 (
                     value,
-                    crate::basic_block::BasicBlock::new(ctx, owner, b),
+                    crate::basic_block::BasicBlock::new(ctx, block_owner, b),
                 )
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod owner_mismatch_tests {
+    use super::*;
+
+    /// A handle whose stated owner does not hold the id must be rejected and
+    /// counted, not resolved in whichever function happens to hold the id.
+    #[test]
+    fn a_stale_owner_is_rejected_and_counted() {
+        let cx = Context::create();
+        let m = cx.create_module("t");
+        let b = cx.create_builder();
+        let ft = cx.i64_type().fn_type(&[cx.i64_type().into()], false);
+        let f = m.add_function("f", ft, None);
+        let entry = cx.append_basic_block(f, "entry");
+        b.position_at_end(entry);
+        let p = f.get_first_param().unwrap().into_int_value();
+        let c = cx.i64_type().const_int(7, false);
+        let add = b.build_int_add(p, c, "sum").unwrap();
+        let id = add.as_instruction_value().unwrap().ir_id();
+
+        // `g` has a shorter arena: it cannot own that id.
+        let g = m.add_function("g", ft, None);
+        let gentry = cx.append_basic_block(g, "entry");
+        b.position_at_end(gentry);
+
+        reset_owner_mismatches();
+        let stale = InstructionValue {
+            ctx: &cx,
+            id,
+            term: None,
+            func: Some(g.index()),
+            _m: PhantomData,
+        };
+        assert!(stale.resolve_inst().is_none());
+        assert_eq!(stale.get_opcode(), InstructionOpcode::Unreachable);
+        assert!(owner_mismatch_count() > 0);
     }
 }

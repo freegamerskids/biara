@@ -294,7 +294,6 @@ fn o0() {
 }
 
 #[test]
-#[ignore = "known range/guest-stack analysis gap after the LLVM removal; tracked in https://github.com/freegamerskids/biara/issues/15"]
 fn o2() {
     check(2);
 }

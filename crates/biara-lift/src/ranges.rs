@@ -794,8 +794,15 @@ impl<'f> EdgeRanges<'f> {
     /// width check, `and x, 0xff` compared against 7 would wrongly bound all
     /// of `x`; without the same-base check, unrelated values would share a
     /// guard.
-    fn guard_equivalent(&self, side: ValueId, value: ValueId) -> Option<u32> {
-        let wv = self.width_of(value)?;
+    fn guard_equivalent(
+        &self,
+        side: ValueId,
+        value: ValueId,
+        limit: Option<u32>,
+    ) -> Option<u32> {
+        let wv = self
+            .width_of(value)?
+            .min(limit.unwrap_or(u32::MAX));
         // Two shapes both count:
         // - keep reloads as loads and prove the slots agree (`same_reload`);
         // - follow a unique reaching store and compare the stored values.
@@ -1088,6 +1095,7 @@ impl<'f> EdgeRanges<'f> {
             depth / 2,
             budget,
             true,
+            None,
         );
         out
     }
@@ -1336,6 +1344,171 @@ impl<'f> EdgeRanges<'f> {
         None
     }
 
+    /// [`Self::guard_range`] projected to the low `limit` bits of `value`.
+    /// A 32-bit comparison can bound the low half of a 64-bit reload; the
+    /// result's width is `limit`, and it says nothing about the upper bits.
+    fn guard_range_limited(
+        &self,
+        value: ValueId,
+        block: BlockId,
+        limit: u32,
+    ) -> Option<ConstantRange> {
+        let mut b = block;
+        for _ in 0..16 {
+            let p = self.single_pred[b.0 as usize]?;
+            let (cond, yes, no) = match self.f.blocks[p.0 as usize].term.as_ref()? {
+                Terminator::CondBr { cond, yes, no } => (*cond, *yes, *no),
+                Terminator::Br(target) if *target == b => {
+                    b = p;
+                    continue;
+                }
+                _ => return None,
+            };
+            let taken = if yes == b {
+                true
+            } else if no == b {
+                false
+            } else {
+                return None;
+            };
+            let mut budget = VISITS;
+            if let Some(range) = self.condition_range_inner(
+                value, cond, taken, DEPTH, &mut budget, false, Some(limit),
+            ) {
+                if !range.full && range.width == limit {
+                    return Some(range);
+                }
+            }
+            b = p;
+        }
+        None
+    }
+
+    /// Low `bits` of `value`, as a range of that width.
+    ///
+    /// Wrapping arithmetic below `bits` depends only on the low `bits` of its
+    /// operands, so a guard that bounds a masked comparison (for example a
+    /// 32-bit `and(load, 0xffffffff)` checked against a constant) bounds the
+    /// masked form of the same value. Add/Sub/Mul/And/Or/Xor preserve this
+    /// property; shifts would need bits beyond the requested window and fall
+    /// back to the generic walk.
+    fn expression_range_masked(
+        &self,
+        value: ValueId,
+        bits: u32,
+        block: BlockId,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<ConstantRange> {
+        if bits == 0 || bits > 128 || depth == 0 || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let m = biara_ir::analysis::mask(bits);
+        if let Some(c) = self.const_value(value) {
+            return Some(ConstantRange::single(c & m, bits));
+        }
+        if let Some(range) = self
+            .guard_range_limited(value, block, bits)
+            .filter(|r| !r.full)
+        {
+            return Some(range);
+        }
+        match self.f.inst(value)? {
+            Inst::Load { .. } => {
+                let origins = self.reaching_origins(value)?;
+                let mut out: Option<ConstantRange> = None;
+                for (stored, store_block) in origins {
+                    let source = self.expression_range_masked(
+                        stored,
+                        bits,
+                        store_block,
+                        depth - 1,
+                        budget,
+                    )?;
+                    out = Some(match out {
+                        None => source,
+                        Some(prev) => hull_range(prev, source),
+                    });
+                }
+                out
+            }
+            Inst::Zext { value, .. }
+            | Inst::Sext { value, .. }
+            | Inst::Trunc { value, .. }
+            | Inst::Cast { value, .. }
+            | Inst::Freeze { value, .. } => self
+                .expression_range_masked(*value, bits, block, depth - 1, budget),
+            Inst::Phi { incoming, .. } => {
+                let mut out: Option<ConstantRange> = None;
+                for (arm, _) in incoming {
+                    let source =
+                        self.expression_range_masked(*arm, bits, block, depth - 1, budget)?;
+                    out = Some(match out {
+                        None => source,
+                        Some(prev) => hull_range(prev, source),
+                    });
+                }
+                out
+            }
+            Inst::Select { cond, yes, no, .. } => {
+                let yes = self
+                    .condition_range_inner(
+                        *yes,
+                        *cond,
+                        true,
+                        depth - 1,
+                        budget,
+                        false,
+                        Some(bits),
+                    )
+                    .or_else(|| {
+                        self.expression_range_masked(*yes, bits, block, depth - 1, budget)
+                    })
+                    .unwrap_or_else(|| ConstantRange::full(bits));
+                let no = self
+                    .condition_range_inner(
+                        *no,
+                        *cond,
+                        false,
+                        depth - 1,
+                        budget,
+                        false,
+                        Some(bits),
+                    )
+                    .or_else(|| {
+                        self.expression_range_masked(*no, bits, block, depth - 1, budget)
+                    })
+                    .unwrap_or_else(|| ConstantRange::full(bits));
+                Some(hull_range(yes, no))
+            }
+            Inst::Bin { op, lhs, rhs, .. } => {
+                let l = self.expression_range_masked(*lhs, bits, block, depth - 1, budget)?;
+                let r = self.expression_range_masked(*rhs, bits, block, depth - 1, budget)?;
+                Some(match op {
+                    BinOp::Add => l.add(&r),
+                    BinOp::Sub => l.sub(&r),
+                    BinOp::Mul => {
+                        if !l.full && !r.full && l.hi * r.hi <= m {
+                            l.multiply(&r)
+                        } else {
+                            ConstantRange::full(bits)
+                        }
+                    }
+                    BinOp::And => exact_bitwise(&l, &r, |a, b| a & b)
+                        .or_else(|| and_low_mask(&l, &r))
+                        .unwrap_or_else(|| ConstantRange::full(bits)),
+                    BinOp::Or => exact_bitwise(&l, &r, |a, b| a | b)
+                        .unwrap_or_else(|| ConstantRange::full(bits)),
+                    BinOp::Xor => exact_bitwise(&l, &r, |a, b| a ^ b)
+                        .unwrap_or_else(|| ConstantRange::full(bits)),
+                    _ => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Whether a guard compares a value to a reload of the same guest slot,
     /// including the x86 `and(lshr(reg, 0), 0xffffffff)` shape. This is used
     /// only by the relative-table resolver; call-argument inference keeps the
@@ -1529,6 +1702,28 @@ impl<'f> EdgeRanges<'f> {
         if !direct.full {
             return Some(direct);
         }
+        // An integer comparison produces an `i1`; its whole range is
+        // `[0, 1]` regardless of the operand type. Without this arm a
+        // `setcc`/`&&` chain (`zext(icmp ne x, 0) << 6`) stopped the walk and
+        // left a length unbounded.
+        if matches!(self.f.inst(value), Some(Inst::Icmp { .. })) {
+            return Some(ConstantRange::new(0, 1, width));
+        }
+        // A `cmov`/`select` carries the branch condition into its arms. The
+        // arm that is chosen only has to obey the condition's fact: for
+        // `n < 32 ? n : 32` the first arm is `[0, 31]` and the second `32`,
+        // so the select is `[0, 32]` instead of the full range of `n`.
+        if let Some(Inst::Select { cond, yes, no, .. }) = self.f.inst(value) {
+            let yes_range = self
+                .condition_range(*yes, *cond, true, depth - 1, budget)
+                .or_else(|| self.expression_range(*yes, block, depth - 1, budget))
+                .unwrap_or_else(|| ConstantRange::full(width));
+            let no_range = self
+                .condition_range(*no, *cond, false, depth - 1, budget)
+                .or_else(|| self.expression_range(*no, block, depth - 1, budget))
+                .unwrap_or_else(|| ConstantRange::full(width));
+            return Some(hull_range(yes_range, no_range));
+        }
         if let Some(Inst::Zext { from, value, .. }) = self.f.inst(value) {
             let source_width = from.int_bits()?;
             let source = self.expression_range(*value, block, depth - 1, budget)?;
@@ -1587,17 +1782,16 @@ impl<'f> EdgeRanges<'f> {
         // load with no intervening clobber.
         if let Some(Inst::Load { ty, ptr, .. }) = self.f.inst(value) {
             let mask = biara_ir::analysis::mask(ty.int_bits()?);
-            if is_local_slot(self.f, *ptr) {
-                let stored = self.store_into(*ptr, value)?;
-                let source = self.expression_range(stored, block, depth - 1, budget)?;
-                return Some(trunc_range(source, mask, width));
-            }
-            // Guest-stack reloads may reach different stores on different
-            // arms. Their ranges hull: every execution reads one of them, so
-            // a contiguous interval covering all is sound; an arm that
-            // reaches the entry with no store (or a clobber) leaves the load
-            // unbounded, which `reaching_values` reports as `None`.
-            // An unresolvable guest load (a clobber, or a CPU-state home read
+            // Builder-local allocas and guest-stack slots both take the value
+            // of a store that reaches the load. The walk proves its answer:
+            // a store that may alias the slot (a different guest base, an
+            // unknown address) or a may-write call returns `None`, and a path
+            // with no store returns `None`. Distinct `alloca` roots are
+            // distinct objects, so unrelated local stores are disjoint.
+            // Reloads may reach different stores on different arms; their
+            // ranges hull: every execution reads one of them, so a contiguous
+            // interval covering all is sound.
+            // An unresolvable load (a clobber, or a CPU-state home read
             // through `env`) is still an unknown of its own type; report the
             // full width so an enclosing mask can bound the result instead of
             // throwing away the whole expression.
@@ -1618,6 +1812,36 @@ impl<'f> EdgeRanges<'f> {
                 });
             }
             return hull;
+        }
+        if let Some(Inst::Bin {
+            op: BinOp::And,
+            ty,
+            lhs,
+            rhs,
+        }) = self.f.inst(value)
+        {
+            if let Some(width) = ty.int_bits() {
+                let knowledge = match (self.const_value(*lhs), self.const_value(*rhs)) {
+                    (_, Some(k)) => Some((k, *lhs)),
+                    (Some(k), _) => Some((k, *rhs)),
+                    _ => None,
+                };
+                if let Some((k, other)) = knowledge {
+                    let k = k & biara_ir::analysis::mask(width);
+                    let bits = k.count_ones();
+                    if k != 0 && k & k.wrapping_add(1) == 0 && bits < width {
+                        if let Some(narrow) = self.expression_range_masked(
+                            other,
+                            bits,
+                            block,
+                            depth - 1,
+                            budget,
+                        ) {
+                            return Some(ConstantRange::new(narrow.lo, narrow.hi, width));
+                        }
+                    }
+                }
+            }
         }
         let Some(Inst::Bin { op, lhs, rhs, .. }) = self.f.inst(value) else {
             return None;
@@ -1787,7 +2011,7 @@ impl<'f> EdgeRanges<'f> {
         depth: u32,
         budget: &mut u32,
     ) -> Option<ConstantRange> {
-        self.condition_range_inner(value, cond, taken, depth, budget, false)
+        self.condition_range_inner(value, cond, taken, depth, budget, false, None)
     }
 
     /// As [`Self::condition_range`], with `path_fact` set when the caller
@@ -1804,12 +2028,15 @@ impl<'f> EdgeRanges<'f> {
         depth: u32,
         budget: &mut u32,
         path_fact: bool,
+        limit: Option<u32>,
     ) -> Option<ConstantRange> {
         if depth == 0 || *budget == 0 {
             return None;
         }
         *budget -= 1;
-        let width = self.width_of(value)?;
+        let width = self
+            .width_of(value)?
+            .min(limit.unwrap_or(u32::MAX));
         if self.is_int(cond) {
             // `cond == value`: the branch proves zero or non-zero.
             if cond == value {
@@ -1824,7 +2051,15 @@ impl<'f> EdgeRanges<'f> {
             Some(Inst::Zext { value: inner, .. })
             | Some(Inst::Sext { value: inner, .. })
             | Some(Inst::Trunc { value: inner, .. }) => {
-                self.condition_range_inner(value, *inner, taken, depth / 2, budget, path_fact)
+                self.condition_range_inner(
+                    value,
+                    *inner,
+                    taken,
+                    depth / 2,
+                    budget,
+                    path_fact,
+                    limit,
+                )
             }
             Some(Inst::Phi { incoming, .. }) => {
                 if incoming.len() > JOIN_PATHS {
@@ -1855,6 +2090,7 @@ impl<'f> EdgeRanges<'f> {
                         depth / 2,
                         budget,
                         path_fact,
+                        limit,
                     )?;
                     out = Some(match out {
                         None => arm,
@@ -1887,6 +2123,7 @@ impl<'f> EdgeRanges<'f> {
                             depth / 2,
                             budget,
                             path_fact,
+                            limit,
                         );
                     }
                     // The lifted flag may also be a boolean spill carried
@@ -1915,7 +2152,7 @@ impl<'f> EdgeRanges<'f> {
                     // projected to the query's width with `trunc_range`, which
                     // declines (full width) when the endpoints fall in
                     // different blocks rather than guessing.
-                    if let Some(wv) = self.guard_equivalent(side, value) {
+                    if let Some(wv) = self.guard_equivalent(side, value, limit) {
                         return Some(trunc_range(region, biara_ir::analysis::mask(wv), wv));
                     }
                     // The flag-byte derivation proves this comparison ran on
@@ -1952,6 +2189,7 @@ impl<'f> EdgeRanges<'f> {
                             depth / 2,
                             budget,
                             path_fact,
+                            limit,
                         );
                     }
                 }
@@ -2369,6 +2607,89 @@ mod tests {
         let inside = ConstantRange::new(0, 47, 64);
         let kept = and_low_mask(&inside, &c(0xffff_ffff, 64)).expect("bounded");
         assert_eq!((kept.lo, kept.hi), (0, 47));
+    }
+
+    /// A guard on a 32-bit projection bounds the masked value, never the
+    /// full 64-bit one: `n = 1 << 40` satisfies `(n & 0xffffffff) < 2` but
+    /// not `[0, 1]`. The explicit masked query is exact; the ordinary guard
+    /// walk must decline.
+    #[test]
+    fn a_32_bit_guard_does_not_bound_the_full_value() {
+        use biara_ir::FuncType;
+        use biara_ir::build::Builder;
+
+        let ty = Type::Int(64);
+        let mut b = Builder::new(
+            "masked_guard",
+            FuncType {
+                ret: Type::Void,
+                params: vec![Type::Int(64)],
+                varargs: false,
+            },
+        );
+        let n = b.add_param(Type::Int(64), "n");
+        let entry = b.add_block("entry");
+        let yes = b.add_block("yes");
+        let no = b.add_block("no");
+        let mask = b.const_typed(0xffff_ffff, 64);
+        let low = b.bin(entry, BinOp::And, &ty, n, mask);
+        let two = b.const_typed(2, 64);
+        let cmp = b.icmp(entry, IntPred::Ult, &ty, low, two);
+        b.cond_br(entry, cmp, yes, no);
+        b.ret(yes, None);
+        b.ret(no, None);
+        let f = b.finish();
+        let edges = EdgeRanges::new(&f);
+
+        let mut budget = VISITS;
+        let masked = edges
+            .expression_range_masked(n, 32, yes, DEPTH, &mut budget)
+            .expect("masked range");
+        assert_eq!((masked.lo, masked.hi, masked.width), (0, 1, 32));
+
+        let mut budget = VISITS;
+        assert!(
+            edges.guard_range(n, yes).is_none(),
+            "a low-32-bit comparison must not bound the whole 64-bit value"
+        );
+    }
+
+    /// A `select` arm gets a fact only from the select's own condition. An
+    /// unrelated comparison between other values must leave the arm wide.
+    #[test]
+    fn a_select_arm_is_not_bounded_by_an_unrelated_condition() {
+        use biara_ir::FuncType;
+        use biara_ir::build::Builder;
+
+        let ty = Type::Int(64);
+        let mut b = Builder::new(
+            "select_arm",
+            FuncType {
+                ret: Type::Void,
+                params: vec![Type::Int(64), Type::Int(64)],
+                varargs: false,
+            },
+        );
+        let n = b.add_param(Type::Int(64), "n");
+        let m = b.add_param(Type::Int(64), "m");
+        let entry = b.add_block("entry");
+        let yes = b.add_block("yes");
+        let no = b.add_block("no");
+        let two = b.const_typed(2, 64);
+        let cmp = b.icmp(entry, IntPred::Ult, &ty, m, two);
+        let zero = b.const_typed(0, 64);
+        let selected = b.select(entry, &ty, cmp, n, zero);
+        b.cond_br(entry, cmp, yes, no);
+        b.ret(yes, None);
+        b.ret(no, None);
+        let f = b.finish();
+        let edges = EdgeRanges::new(&f);
+
+        let mut budget = VISITS;
+        let range = edges
+            .expression_range(selected, yes, DEPTH, &mut budget)
+            .expect("select range");
+        assert!(range.full, "n is not constrained by `m < 2`: {range:?}");
     }
 
     #[test]

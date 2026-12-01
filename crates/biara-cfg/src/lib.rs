@@ -717,10 +717,11 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
     }
 
     /// Attach cold code inside a known function body after the last block the
-    /// reachable CFG decoded. The tail is adopted only when it contains a
-    /// direct jump back into the body's extent: this is the dominant cold-tail
-    /// shape (a jump block after an `int3`), and it rejects padding, data and
-    /// unrelated bytes an unwind range can also cover.
+    /// reachable CFG decoded. The tail is adopted when it contains a direct
+    /// jump back into the body's extent, or when the linear walk reaches the
+    /// exact body end on a terminal exit: a `ret` or a jump to another
+    /// function (a tail call). A run of trap padding has neither, so it is
+    /// still rejected; so is data the extent happens to cover.
     fn cold_tails(&mut self) {
         let opts = self.opts;
         let extents: &[Range<u64>] = if !opts.function_extents.is_empty() {
@@ -757,6 +758,8 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
             let mut added = Vec::new();
             let mut fresh = Vec::new();
             let mut has_jump = false;
+            let mut tail_exit = false;
+            let mut tail_calls = BTreeSet::new();
             while pc < end {
                 if pc != entry && self.opts.function_starts.contains(&pc) {
                     break;
@@ -790,15 +793,48 @@ impl<'c, F: Fn(u64) -> Option<(&'c [u8], u64)>> Recovery<'_, 'c, F> {
                     matches!(exit.kind, ExitKind::Jump(target)
                         if target != next && target >= entry && target < end)
                 });
+                // The exact extent end reached on a terminal exit is the
+                // other cold-tail shape: a cold `ret`, or a jump out of the
+                // body (a tail call). A trap run ends on Trap and never
+                // satisfies this, so padding stays out.
+                let terminal = block.exits.iter().any(|exit| match exit.kind {
+                    ExitKind::Return
+                    | ExitKind::IndirectJump { .. }
+                    | ExitKind::PointerTailCall { .. }
+                    | ExitKind::ComputedIndex
+                    | ExitKind::RegisterTarget => true,
+                    // A jump to the next address is normally the fallthrough
+                    // a cut translation synthesises. At the exact extent end
+                    // it is a real tail call when a known function starts
+                    // there (the issue-16 helper is adjacent to the body).
+                    ExitKind::Jump(target) => {
+                        target != next
+                            || (target == end && self.cfg.functions.contains_key(&target))
+                    }
+                    _ => false,
+                });
+                if next == end && terminal {
+                    tail_exit = true;
+                }
+                for exit in &block.exits {
+                    if let ExitKind::Jump(target) = exit.kind
+                        && (target != next || target >= end)
+                        && (target < entry || target >= end)
+                        && self.cfg.functions.contains_key(&target)
+                    {
+                        tail_calls.insert(target);
+                    }
+                }
                 added.push(pc);
                 if !existing {
                     fresh.push(pc);
                 }
                 pc = next;
             }
-            if has_jump {
+            if has_jump || tail_exit {
                 if let Some(function) = self.cfg.functions.get_mut(&entry) {
                     function.blocks.extend(added);
+                    function.tail_calls.extend(tail_calls);
                 }
             } else {
                 for pc in fresh {
@@ -1755,6 +1791,74 @@ mod tests {
                 .flat_map(|exit| exit.kind.local_successors())
                 .collect();
             assert!(!predecessors.contains(&(BASE + 14)));
+        });
+    }
+
+    /// The issue-16 repro: a sized body ends in `ret`, followed directly by
+    /// more code in the same unwind range that ends in another `ret`. The
+    /// linear tail walk reaches the exact extent end on a terminal return.
+    #[test]
+    fn cold_tail_ending_in_ret_is_decoded() {
+        with_lib(|lib| {
+            let bytes: &[u8] = &[
+                0xc3, // ret (hot)
+                0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
+                0x83, 0xc0, 0x09, // add eax, 9
+                0xc3, // ret (cold)
+            ];
+            let opts = Options {
+                function_starts: BTreeSet::from([BASE]),
+                function_extents: vec![BASE..BASE + bytes.len() as u64],
+                ..Default::default()
+            };
+            let cfg = recover(lib, |pc| code_at(bytes, pc), [BASE], &opts).unwrap();
+            let function = &cfg.functions[&BASE];
+            assert!(function.blocks.contains(&(BASE + 1)));
+            let cold = &cfg.blocks[&(BASE + 1)];
+            assert_eq!(cold.end(), BASE + bytes.len() as u64);
+            assert!(
+                cold.exits
+                    .iter()
+                    .any(|exit| exit.kind == ExitKind::Return)
+            );
+        });
+    }
+
+    /// The issue-16 repro: the cold tail after `int3` ends in a jump to a
+    /// different function. That jump is a tail-call exit, not a reason to
+    /// drop the tail.
+    #[test]
+    fn cold_tail_ending_in_out_of_function_jump_is_decoded() {
+        with_lib(|lib| {
+            let tail = BASE + 2;
+            let helper = BASE + 17;
+            let bytes: &[u8] = &[
+                0xc3, // ret (hot)
+                0xcc, // int3
+                0xba, 0x48, 0x00, 0x00, 0x00, // mov edx, 0x48
+                0x48, 0x83, 0xc4, 0x20, // add rsp, 0x20
+                0x5e, // pop rsi
+                0xe9, 0x00, 0x00, 0x00, 0x00, // jmp helper
+                0x89, 0xd0, // mov eax, edx
+                0xc3, // ret
+            ];
+            assert_eq!(bytes.len() as u64, helper - BASE + 3);
+            let opts = Options {
+                function_starts: BTreeSet::from([BASE, helper]),
+                function_extents: vec![BASE..helper, helper..helper + 3],
+                ..Default::default()
+            };
+            let cfg = recover(lib, |pc| code_at(bytes, pc), [BASE, helper], &opts).unwrap();
+            let function = &cfg.functions[&BASE];
+            assert!(function.blocks.contains(&tail));
+            let cold = &cfg.blocks[&tail];
+            assert_eq!(cold.end(), helper);
+            assert!(
+                cold.exits
+                    .iter()
+                    .any(|exit| exit.kind == ExitKind::Jump(helper))
+            );
+            assert!(function.tail_calls.contains(&helper));
         });
     }
 
